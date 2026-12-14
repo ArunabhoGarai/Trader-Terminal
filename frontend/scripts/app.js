@@ -180,6 +180,56 @@ function renderMarket() {
 }
 
 const marketRowMap = new Map();
+const quoteByKey = new Map();
+const quoteById = new Map();
+const quoteBySym = new Map();
+const seenActionEventIds = new Set();
+
+function rebuildFrontendQuoteMaps() {
+  quoteByKey.clear();
+  quoteById.clear();
+  quoteBySym.clear();
+  for (let i = 0; i < state.quotes.length; i++) {
+    const q = state.quotes[i];
+    if (!q) continue;
+    const k = keyFor(q);
+    if (!quoteByKey.has(k)) quoteByKey.set(k, q);
+    const idStr = String(q.instrumentId || '').trim();
+    if (idStr && !quoteById.has(idStr)) quoteById.set(idStr, q);
+    if (q.symbol) {
+      const upper = String(q.symbol).toUpperCase().trim();
+      const clean = upper.replace(/-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i, '').trim();
+      if (!quoteBySym.has(upper)) quoteBySym.set(upper, q);
+      if (!quoteBySym.has(clean)) quoteBySym.set(clean, q);
+    }
+  }
+}
+
+function findQuoteForEvent(event) {
+  if (!event) return null;
+  const ex = String(event.exchange || 'NSEEQ').toUpperCase();
+  const idStr = String(event.instrumentId || '').trim();
+  if (idStr) {
+    const exact = quoteByKey.get(`${ex}:${idStr}`);
+    if (exact) return exact;
+    const byId = quoteById.get(idStr);
+    if (byId) return byId;
+  }
+  if (event.symbol) {
+    const upper = String(event.symbol).toUpperCase().trim();
+    return quoteBySym.get(upper) || quoteBySym.get(upper.replace(/-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i, '').trim()) || null;
+  }
+  return null;
+}
+
+function rebuildSeenActionEvents() {
+  seenActionEventIds.clear();
+  for (let i = 0; i < state.actionWatch.length; i++) {
+    const ev = state.actionWatch[i];
+    if (!ev) continue;
+    seenActionEventIds.add(ev.id || `${ev.exchange || 'NSEEQ'}:${ev.instrumentId}:${ev.status}:${ev.lastPrice}:${ev.timestamp || ''}`);
+  }
+}
 
 function buildMarketRowMap() {
   marketRowMap.clear();
@@ -191,6 +241,7 @@ function buildMarketRowMap() {
       marketRowMap.set(key, {
         tr,
         arrowCell: cells[3],
+        symbolCell: cells[5],
         rateCell: cells[6],
         chgCell: cells[7],
         bidQtyCell: cells[8],
@@ -337,24 +388,21 @@ function analysisOptions() {
 function highDistance(quote) { return Math.max(0, ((quote.week52High - quote.lastPrice) / quote.week52High) * 100); }
 function lowDistance(quote) { return Math.max(0, ((quote.lastPrice - quote.week52Low) / quote.week52Low) * 100); }
 
+function matchesActionEvent(event, options) {
+  if (!findQuoteForEvent(event)) return false;
+  const exchange = String(event.exchange || '').toUpperCase();
+  const isFutureOption = (event.segment || '').toUpperCase() === 'F&O' || exchange.endsWith('FO');
+  const exchangeAllowed = exchange.startsWith('NSE') ? options.nse : exchange.startsWith('BSE') ? options.bse : false;
+  const typeAllowed = isFutureOption ? options.fo : options.cash;
+  const triggerAllowed = event.status === 'New High' ? options.high : options.low;
+  return exchangeAllowed && typeAllowed && triggerAllowed;
+}
+
 function analysisRows() {
   const options = analysisOptions();
   if (state.analysisTab === 'action') {
-    return state.actionWatch.filter((event) => {
-      // Must strictly belong to the user's active Market Watch
-      const isInWatchlist = state.quotes.some((q) => 
-        String(q.instrumentId) === String(event.instrumentId) || 
-        (q.symbol && event.symbol && q.symbol === event.symbol)
-      );
-      if (!isInWatchlist) return false;
-
-      const exchange = String(event.exchange || '').toUpperCase();
-      const isFutureOption = (event.segment || '').toUpperCase() === 'F&O' || exchange.endsWith('FO');
-      const exchangeAllowed = exchange.startsWith('NSE') ? options.nse : exchange.startsWith('BSE') ? options.bse : false;
-      const typeAllowed = isFutureOption ? options.fo : options.cash;
-      const triggerAllowed = event.status === 'New High' ? options.high : options.low;
-      return exchangeAllowed && typeAllowed && triggerAllowed;
-    });
+    if (quoteByKey.size === 0 && state.quotes.length > 0) rebuildFrontendQuoteMaps();
+    return state.actionWatch.filter((event) => matchesActionEvent(event, options));
   }
   const filterRows = (sourceRows) => sourceRows.filter((quote) => {
     const exchange = String(quote.exchange || 'NSEEQ').toUpperCase();
@@ -458,12 +506,20 @@ function formatEventTime(event) {
 }
 
 function renderAnalysis() {
+  const analysisWin = el('analysis-window');
+  const isActionTab = state.analysisTab === 'action';
+
+  // Always keep alert count badge updated, even when modal is hidden
+  if (isActionTab && analysisWin && analysisWin.classList.contains('is-hidden')) {
+    const visibleCount = state.actionWatch.reduce((cnt, ev) => cnt + (matchesActionEvent(ev, analysisOptions()) ? 1 : 0), 0);
+    updateAlertBadge(visibleCount);
+    return;
+  }
+
   const tabName = document.querySelector(`[data-analysis-tab="${state.analysisTab}"]`)?.textContent || 'Action Watch';
   const modeLabel = state.session?.mode === 'LIVE' ? 'live IIFL market data' : 'simulation data';
   const wsLabel = state.wsConnected ? '· WebSocket connected' : '· polling';
   el('analysis-summary').textContent = `${tabName} · ${modeLabel} ${wsLabel}`;
-
-  const isActionTab = state.analysisTab === 'action';
   
   const thead = el('analysis-head');
   if (thead) {
@@ -498,7 +554,7 @@ function renderAnalysis() {
       const dirClass = event.direction === 'up' ? 'analysis-tick-up' : event.direction === 'down' ? 'analysis-tick-down' : 'analysis-tick-flat';
       
       let sym = event.symbol;
-      const live = state.quotes.find((q) => String(q.instrumentId) === String(event.instrumentId));
+      const live = findQuoteForEvent(event);
       if (!sym && live && live.symbol) sym = live.symbol;
       if (!sym && Array.isArray(state.suggestions)) {
         const cat = state.suggestions.find((s) => String(s.instrumentId) === String(event.instrumentId));
@@ -739,8 +795,12 @@ function loadStateFromCache() {
 
 function applyTerminalPayload(data) {
   if (Array.isArray(data.quotes)) state.quotes = data.quotes.map(quoteFromPrice);
+  rebuildFrontendQuoteMaps();
   if (data.watchlist) state.watchlist = data.watchlist;
-  if (Array.isArray(data.actionWatch)) state.actionWatch = data.actionWatch;
+  if (Array.isArray(data.actionWatch)) {
+    state.actionWatch = data.actionWatch;
+    rebuildSeenActionEvents();
+  }
   if (data.marketAnalysis) state.marketAnalysis = data.marketAnalysis;
   if (data.columnWidths && Object.keys(data.columnWidths).length > 0) state.columnWidths = data.columnWidths;
   else if (data.session?.columnWidths && Object.keys(data.session.columnWidths).length > 0) state.columnWidths = data.session.columnWidths;
@@ -827,6 +887,18 @@ function scheduleRender() {
   });
 }
 
+let analysisRenderTimer = null;
+function scheduleAnalysisOnlyRender() {
+  if (analysisRenderTimer) return;
+  analysisRenderTimer = setTimeout(() => {
+    analysisRenderTimer = null;
+    const analysisWin = el('analysis-window');
+    if (analysisWin && !analysisWin.classList.contains('is-hidden') && state.analysisTab !== 'action') {
+      renderAnalysis();
+    }
+  }, 350);
+}
+
 function applyIndexUpdate(name, data) {
   if (!data) return;
   const v = el(`${name}-value`);
@@ -843,14 +915,17 @@ function applyIndexUpdate(name, data) {
 }
 
 function prependActionWatchRow(event) {
+  const analysisWin = el('analysis-window');
   const tbody = el('analysis-body');
   if (!tbody || state.analysisTab !== 'action') return;
-  
+  if (analysisWin && analysisWin.classList.contains('is-hidden')) return;
+  if (!matchesActionEvent(event, analysisOptions())) return;
+
   const emptyRow = tbody.querySelector('.analysis-empty');
   if (emptyRow) emptyRow.closest('tr')?.remove();
 
   let sym = event.symbol;
-  const live = state.quotes.find((q) => String(q.instrumentId) === String(event.instrumentId));
+  const live = findQuoteForEvent(event);
   if (!sym && live && live.symbol) sym = live.symbol;
   if (!sym && Array.isArray(state.suggestions)) {
     const cat = state.suggestions.find((s) => String(s.instrumentId) === String(event.instrumentId));
@@ -880,40 +955,92 @@ function prependActionWatchRow(event) {
   while (tbody.children.length > 10000) {
     tbody.lastElementChild.remove();
   }
-
-  updateAlertBadge(state.actionWatch ? state.actionWatch.length : tbody.children.length);
 }
 
-function applyDeltaPatch(delta) {
+function handleIncomingActionEvents(events) {
+  if (!Array.isArray(events) || events.length === 0) return;
+  if (quoteByKey.size === 0 && state.quotes.length > 0) rebuildFrontendQuoteMaps();
+
+  const validEvents = [];
+  for (const ev of events) {
+    if (!ev || !findQuoteForEvent(ev)) continue;
+    const dedupeId = ev.id || `${ev.exchange || 'NSEEQ'}:${ev.instrumentId}:${ev.status}:${ev.lastPrice}:${ev.timestamp || ''}`;
+    if (seenActionEventIds.has(dedupeId)) continue;
+    seenActionEventIds.add(dedupeId);
+    validEvents.push(ev);
+  }
+  if (validEvents.length === 0) return;
+
+  processBreakoutEvents(validEvents);
+  flashNewAlerts(validEvents);
+
+  if (Array.isArray(state.actionWatch)) {
+    state.actionWatch.unshift(...validEvents);
+    if (state.actionWatch.length > 10000) state.actionWatch.length = 10000;
+  }
+
+  const options = analysisOptions();
+  const visibleCount = state.actionWatch.reduce((cnt, ev) => cnt + (matchesActionEvent(ev, options) ? 1 : 0), 0);
+  updateAlertBadge(visibleCount);
+
+  if (state.analysisTab === 'action') {
+    for (let i = validEvents.length - 1; i >= 0; i--) {
+      prependActionWatchRow(validEvents[i]);
+    }
+  }
+}
+
+function setRowBreakoutBadgeDOM(qKey, badgeType) {
+  const row = marketRowMap.get(qKey);
+  if (!row || !row.symbolCell) return;
+  let badgeEl = row.symbolCell.querySelector('.scrip-breakout-badge');
+  if (!badgeType) {
+    if (badgeEl) badgeEl.remove();
+    return;
+  }
+  const badgeClass = `scrip-breakout-badge ${badgeType === 'HIGH' ? 'breakout-badge-high' : 'breakout-badge-low'}`;
+  if (!badgeEl) {
+    badgeEl = document.createElement('span');
+    badgeEl.className = badgeClass;
+    badgeEl.textContent = badgeType;
+    row.symbolCell.appendChild(document.createTextNode(' '));
+    row.symbolCell.appendChild(badgeEl);
+  } else {
+    badgeEl.className = badgeClass;
+    badgeEl.textContent = badgeType;
+  }
+}
+
+function applyDeltaPatch(delta, opts = {}) {
   if (!delta || !delta.id) return;
   const instId = String(delta.id);
   const ex = delta.ex || 'NSEEQ';
+  if (quoteByKey.size === 0 && state.quotes.length > 0) rebuildFrontendQuoteMaps();
 
-  // 1. In-Place update in state.quotes array
-  let targetQuote = null;
-  for (let i = 0; i < state.quotes.length; i++) {
-    const q = state.quotes[i];
-    if (String(q.instrumentId) === instId || (q.exchange === ex && String(q.instrumentId) === instId)) {
-      targetQuote = q;
-      if (delta.lp !== undefined) q.lastPrice = delta.lp;
-      if (delta.pct !== undefined) q.pctChange = delta.pct;
-      if (delta.h !== undefined) q.high = delta.h;
-      if (delta.l !== undefined) q.low = delta.l;
-      if (delta.o !== undefined) q.open = delta.o;
-      if (delta.c !== undefined) { q.close = delta.c; q.pcClose = delta.c; }
-      if (delta.bp !== undefined) q.bidPrice = delta.bp;
-      if (delta.bq !== undefined) q.bidQty = delta.bq;
-      if (delta.ap !== undefined) q.offerPrice = delta.ap;
-      if (delta.aq !== undefined) q.offerQty = delta.aq;
-      if (delta.v !== undefined) q.totalQty = delta.v;
-      if (delta.w52h !== undefined && delta.w52h > 0) q.week52High = delta.w52h;
-      if (delta.w52l !== undefined && delta.w52l > 0) q.week52Low = delta.w52l;
+  // 1. O(1) in-place update in state.quotes
+  const targetQuote = quoteByKey.get(`${ex}:${instId}`) || quoteById.get(instId) || null;
+  const prev52H = targetQuote ? (Number(targetQuote.week52High) || 0) : 0;
+  const prev52L = targetQuote ? (Number(targetQuote.week52Low) || 0) : 0;
 
-      // Dynamic realtime 52W bound progression
-      if (q.high > 0 && q.high > (q.week52High || 0)) q.week52High = q.high;
-      if (q.low > 0 && q.week52Low > 0 && q.low < q.week52Low) q.week52Low = q.low;
-      break;
-    }
+  if (targetQuote) {
+    if (delta.lp !== undefined) targetQuote.lastPrice = delta.lp;
+    if (delta.pct !== undefined) targetQuote.pctChange = delta.pct;
+    if (delta.h !== undefined) targetQuote.high = delta.h;
+    if (delta.l !== undefined) targetQuote.low = delta.l;
+    if (delta.o !== undefined) targetQuote.open = delta.o;
+    if (delta.c !== undefined) { targetQuote.close = delta.c; targetQuote.pcClose = delta.c; }
+    if (delta.bp !== undefined) targetQuote.bidPrice = delta.bp;
+    if (delta.bq !== undefined) targetQuote.bidQty = delta.bq;
+    if (delta.ap !== undefined) targetQuote.offerPrice = delta.ap;
+    if (delta.aq !== undefined) targetQuote.offerQty = delta.aq;
+    if (delta.v !== undefined) targetQuote.totalQty = delta.v;
+    if (delta.w52h !== undefined && delta.w52h > 0) targetQuote.week52High = delta.w52h;
+    if (delta.w52l !== undefined && delta.w52l > 0) targetQuote.week52Low = delta.w52l;
+    if (delta.time) targetQuote.updatedAt = delta.time;
+
+    // Dynamic realtime 52W bound progression
+    if (targetQuote.high > 0 && targetQuote.high > (targetQuote.week52High || 0)) targetQuote.week52High = targetQuote.high;
+    if (targetQuote.low > 0 && targetQuote.week52Low > 0 && targetQuote.low < targetQuote.week52Low) targetQuote.week52Low = targetQuote.low;
   }
 
   // 2. Direct DOM cell mutation in O(1) micro-time
@@ -936,9 +1063,17 @@ function applyDeltaPatch(delta) {
 
       row.rateCell.className = diff > 0 ? 'rate-up' : (diff < 0 ? 'rate-down' : 'plain-rate');
       row.chgCell.className = diff > 0 ? 'chg-fill-pos' : (diff < 0 ? 'chg-fill-neg' : 'chg-fill-flat');
-      
+
       row.arrowCell.textContent = diff >= 0 ? '▲' : '▼';
       row.arrowCell.className = diff >= 0 ? 'up-arrow' : 'down-arrow';
+
+      // Keep intraday surpass row highlight accurate in O(1)
+      const dayHigh = Number(targetQuote.high) || 0;
+      const dayLow = Number(targetQuote.low) || 0;
+      const isAtDayHigh = ltp > 0 && dayHigh > 0 && ltp >= dayHigh;
+      const isAtDayLow = ltp > 0 && dayLow > 0 && ltp <= dayLow;
+      row.tr.classList.toggle('row-surpass-high', isAtDayHigh);
+      row.tr.classList.toggle('row-surpass-low', !isAtDayHigh && isAtDayLow);
 
       if (delta.bp !== undefined) row.bidPriceCell.textContent = fmt(targetQuote.bidPrice);
       if (delta.bq !== undefined) row.bidQtyCell.textContent = qty(targetQuote.bidQty);
@@ -952,11 +1087,17 @@ function applyDeltaPatch(delta) {
       if (targetQuote.week52High > 0 && row.w52HighCell) row.w52HighCell.textContent = fmt(targetQuote.week52High);
       if (targetQuote.week52Low > 0 && row.w52LowCell) row.w52LowCell.textContent = fmt(targetQuote.week52Low);
 
-      // Micro-tick hardware flash
-      const flashClass = diff >= 0 ? 'flash-tick-up' : 'flash-tick-down';
-      row.rateCell.classList.remove('flash-tick-up', 'flash-tick-down');
-      void row.rateCell.offsetWidth;
-      row.rateCell.classList.add(flashClass);
+      // Lightweight tick flash (skip forced synchronous reflow on batched deltas to prevent layout thrashing)
+      if (!opts.deferRender) {
+        const flashClass = diff >= 0 ? 'flash-tick-up' : 'flash-tick-down';
+        row.rateCell.classList.remove('flash-tick-up', 'flash-tick-down');
+        void row.rateCell.offsetWidth;
+        row.rateCell.classList.add(flashClass);
+      }
+    }
+
+    if (!opts.deferRender && activeChartQuote && keyFor(activeChartQuote) === qKey) {
+      updateLiveChartTick([targetQuote]);
     }
   }
 
@@ -1039,27 +1180,13 @@ function applyDeltaPatch(delta) {
 
   // 4. Process new action watch breakout events with instant 0ms DOM prepend
   if (Array.isArray(delta.newEvents) && delta.newEvents.length > 0) {
-    const validEvents = delta.newEvents.filter((ev) => 
-      state.quotes.some((q) => String(q.instrumentId) === String(ev.instrumentId) || (q.symbol && ev.symbol && q.symbol === ev.symbol))
-    );
-    if (validEvents.length > 0) {
-      processBreakoutEvents(validEvents);
-      flashNewAlerts(validEvents);
-      if (Array.isArray(state.actionWatch)) {
-        state.actionWatch.unshift(...validEvents);
-        if (state.actionWatch.length > 10000) state.actionWatch.length = 10000;
-      }
-      updateAlertBadge(state.actionWatch ? state.actionWatch.length : 0);
-      if (state.analysisTab === 'action') {
-        for (let i = validEvents.length - 1; i >= 0; i--) {
-          prependActionWatchRow(validEvents[i]);
-        }
-      }
-    }
+    handleIncomingActionEvents(delta.newEvents);
   }
 
-  // 5. If Action Watch tab is open and 52W high/low updated, patch visible Action Watch rows
-  if (state.analysisTab === 'action' && (delta.w52h > 0 || delta.w52l > 0)) {
+  // 5. If Action Watch modal is visible and 52W high/low actually changed, patch visible Action Watch rows
+  const analysisWin = el('analysis-window');
+  const w52Changed = targetQuote && (targetQuote.week52High !== prev52H || targetQuote.week52Low !== prev52L);
+  if (w52Changed && analysisWin && !analysisWin.classList.contains('is-hidden') && state.analysisTab === 'action') {
     const tbody = el('analysis-body');
     if (tbody) {
       const rows = tbody.querySelectorAll('tr');
@@ -1067,24 +1194,68 @@ function applyDeltaPatch(delta) {
         const tokenCell = tr.children[2];
         const symCell = tr.children[3];
         if (tokenCell && (tokenCell.textContent.trim() === instId || (targetQuote && symCell && symCell.textContent.trim() === targetQuote.symbol))) {
-          if (delta.w52l > 0 && tr.children[6]) tr.children[6].textContent = fmt(delta.w52l);
-          if (delta.w52h > 0 && tr.children[7]) tr.children[7].textContent = fmt(delta.w52h);
+          if (targetQuote.week52Low > 0 && tr.children[6]) tr.children[6].textContent = fmt(targetQuote.week52Low);
+          if (targetQuote.week52High > 0 && tr.children[7]) tr.children[7].textContent = fmt(targetQuote.week52High);
         }
       });
     }
   }
 
-  // 6. If non-action scanner tab is open, schedule render to update it in real-time
-  const analysisWin = el('analysis-window');
-  if (analysisWin && !analysisWin.classList.contains('is-hidden') && state.analysisTab !== 'action') {
-    scheduleRender();
+  // 6. If non-action scanner tab is visible, throttle scanner-only re-render (never rebuilds Market Watch DOM)
+  if (!opts.deferRender && analysisWin && !analysisWin.classList.contains('is-hidden') && state.analysisTab !== 'action') {
+    scheduleAnalysisOnlyRender();
+  }
+}
+
+let lastClockWarnAt = 0;
+function checkServerClockOffset(serverTimeMs) {
+  if (!serverTimeMs) return;
+  const diffSec = Math.round((serverTimeMs - Date.now()) / 1000);
+  if (Math.abs(diffSec) > 15 && Date.now() - lastClockWarnAt > 60000) {
+    lastClockWarnAt = Date.now();
+    console.warn(`[CLOCK] Server clock differs from local clock by ${diffSec}s. Check server NTP synchronization.`);
   }
 }
 
 function handleWebSocketMessage(data) {
+  if (data.serverTimeMs) checkServerClockOffset(data.serverTimeMs);
+
   switch (data.type) {
     case 'delta':
       applyDeltaPatch(data);
+      break;
+
+    case 'delta_batch':
+      if (Array.isArray(data.items)) {
+        for (let i = 0; i < data.items.length; i++) {
+          applyDeltaPatch(data.items[i], { deferRender: true });
+        }
+        if (activeChartQuote && el('chart-window') && !el('chart-window').classList.contains('is-hidden')) {
+          updateLiveChartTick(state.quotes);
+        }
+        const analysisWin = el('analysis-window');
+        if (analysisWin && !analysisWin.classList.contains('is-hidden') && state.analysisTab !== 'action') {
+          scheduleAnalysisOnlyRender();
+        }
+      }
+      break;
+
+    case 'action_watch_event':
+      handleIncomingActionEvents(data.events || data.newEvents);
+      break;
+
+    case 'analysis_update':
+      if (data.marketAnalysis) state.marketAnalysis = data.marketAnalysis;
+      scheduleAnalysisOnlyRender();
+      break;
+
+    case 'simulation_sync':
+      if (Array.isArray(data.quotes)) state.quotes = data.quotes.map(quoteFromPrice);
+      rebuildFrontendQuoteMaps();
+      if (data.watchlist) state.watchlist = data.watchlist;
+      if (data.marketAnalysis) state.marketAnalysis = data.marketAnalysis;
+      if (data.session) setSession(data.session);
+      scheduleRender();
       break;
 
     case 'delta_index':
@@ -1096,8 +1267,12 @@ function handleWebSocketMessage(data) {
     case 'watchlist':
       // Apply full payload update
       if (Array.isArray(data.quotes)) state.quotes = data.quotes.map(quoteFromPrice);
+      rebuildFrontendQuoteMaps();
       if (data.watchlist) state.watchlist = data.watchlist;
-      if (Array.isArray(data.actionWatch)) state.actionWatch = data.actionWatch;
+      if (Array.isArray(data.actionWatch)) {
+        state.actionWatch = data.actionWatch;
+        rebuildSeenActionEvents();
+      }
       if (data.marketAnalysis) state.marketAnalysis = data.marketAnalysis;
       if (data.session) setSession(data.session);
 
@@ -1122,13 +1297,12 @@ function handleWebSocketMessage(data) {
       }
 
       if (state.selectedKey && !state.quotes.some((quote) => keyFor(quote) === state.selectedKey)) state.selectedKey = null;
-      
+
       // Fast non-blocking UI render via requestAnimationFrame
       scheduleRender();
       break;
 
     case 'pong':
-      // Heartbeat response, no action needed
       break;
 
     default:
@@ -1156,6 +1330,7 @@ function processBreakoutEvents(events) {
     // Set or reset the 1-minute expiration timer
     const key = keyFor(ev);
     state.breakoutBadges.set(key, badgeData);
+    setRowBreakoutBadgeDOM(key, badgeType);
 
     // Also map by bare symbol for 100% resilient lookup
     const cleanSym = String(ev.symbol || '').replace(/-(EQ|BE|SM|ST|BZ|E1|E2)$/i, '').toUpperCase().trim();
@@ -1167,15 +1342,13 @@ function startBreakoutBadgeCleaner() {
   setInterval(() => {
     if (!state.breakoutBadges || state.breakoutBadges.size === 0) return;
     const now = Date.now();
-    let changed = false;
     for (const [k, v] of state.breakoutBadges.entries()) {
       if (v.expiresAt <= now) {
         state.breakoutBadges.delete(k);
-        changed = true;
+        if (!k.startsWith('SYM:')) {
+          setRowBreakoutBadgeDOM(k, null);
+        }
       }
-    }
-    if (changed) {
-      renderMarket();
     }
   }, 1000);
 }
@@ -1559,7 +1732,7 @@ async function fetchAnalysisData() {
     if (Array.isArray(data.volume) && data.volume.length > 0) state.marketAnalysis.volume = data.volume;
     if (Array.isArray(data.value) && data.value.length > 0) state.marketAnalysis.value = data.value;
     
-    if (!el('analysis-window').classList.contains('is-hidden')) renderAnalysis();
+    if (!el('analysis-window').classList.contains('is-hidden') && state.analysisTab !== 'action') renderAnalysis();
   } catch (_) { /* non-critical */ }
 }
 
