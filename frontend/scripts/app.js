@@ -25,7 +25,10 @@ const state = {
   suggestions: [],
   selectedSuggestion: null,
   searchTimer: null,
+  searchAbortController: null,
   searchRequest: 0,
+  watchlistVersion: 0,
+  addingScrip: false,
   // WebSocket state
   ws: null,
   wsReconnectTimer: null,
@@ -286,6 +289,69 @@ function chooseSuggestion(item) {
   renderSearchResults();
 }
 
+let normalizedCatalog = [];
+const LOCAL_CLEAN_SYM_RE = /-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i;
+
+function buildLocalCatalogIndex(instruments) {
+  normalizedCatalog = (instruments || []).map(inst => {
+    const symU = String(inst.symbol || '').toUpperCase();
+    const cleanSym = symU.replace(LOCAL_CLEAN_SYM_RE, '').trim();
+    return {
+      inst,
+      exU: String(inst.exchange || '').toUpperCase(),
+      segU: String(inst.segment || ''),
+      symU,
+      cleanSym,
+      nameU: String(inst.displayName || '').toUpperCase(),
+      idStr: String(inst.instrumentId || '').trim(),
+    };
+  });
+}
+
+function findLocalSuggestions(query, limit = 25) {
+  const needle = String(query || '').trim().toUpperCase();
+  if (!needle || normalizedCatalog.length === 0) return [];
+
+  const exFilter = state.filters.exchange;
+  const segFilter = state.filters.segment;
+  const buckets = [[], [], [], [], [], [], [], [], []];
+
+  for (let i = 0; i < normalizedCatalog.length; i++) {
+    const entry = normalizedCatalog[i];
+    if (exFilter !== 'ALL' && entry.exU !== exFilter && !entry.exU.startsWith(exFilter)) continue;
+    if (segFilter !== 'ALL' && entry.segU !== segFilter) continue;
+
+    let tier = -1;
+    if (entry.idStr === needle) tier = 0;
+    else if (entry.cleanSym === needle || entry.symU === needle) tier = 1;
+    else if (entry.symU.startsWith(needle) || entry.cleanSym.startsWith(needle)) tier = 2;
+    else if (entry.nameU === needle) tier = 3;
+    else if (entry.nameU.startsWith(needle)) tier = 4;
+    else if (entry.nameU.includes(needle)) tier = 5;
+    else if (entry.symU.includes(needle)) tier = 6;
+    else if (entry.idStr.includes(needle)) tier = 7;
+
+    if (tier >= 0) buckets[tier].push(entry);
+  }
+
+  const compareEntries = (a, b) => {
+    if (a.cleanSym !== b.cleanSym) return a.cleanSym.localeCompare(b.cleanSym);
+    if (a.exU !== b.exU) return a.exU === 'NSEEQ' ? -1 : 1;
+    return a.symU.localeCompare(b.symU);
+  };
+
+  const results = [];
+  for (const bucket of buckets) {
+    if (bucket.length === 0) continue;
+    bucket.sort(compareEntries);
+    for (const entry of bucket) {
+      results.push(entry.inst);
+      if (results.length >= limit) return results;
+    }
+  }
+  return results;
+}
+
 async function loadCatalog() {
   try {
     const res = await fetch('/api/instruments/catalog');
@@ -293,6 +359,7 @@ async function loadCatalog() {
       const data = await res.json();
       if (Array.isArray(data.instruments)) {
         state.catalog = data.instruments;
+        buildLocalCatalogIndex(state.catalog);
         console.log(`[CATALOG] Preloaded ${state.catalog.length} instruments for instant 0ms search.`);
       }
     }
@@ -304,70 +371,41 @@ function searchInstruments() {
   if (!input) return;
   const query = input.value.trim();
   state.selectedSuggestion = null;
+  clearTimeout(state.searchTimer);
+  if (state.searchAbortController) {
+    try { state.searchAbortController.abort(); } catch (_) {}
+    state.searchAbortController = null;
+  }
+
   if (!query) {
     state.suggestions = [];
     renderSearchResults();
     return;
   }
 
-  const needle = query.toUpperCase();
-  const exFilter = state.filters.exchange;
-  const segFilter = state.filters.segment;
-
-  // 1. INSTANT (0ms) Local Search over in-memory catalog
-  if (Array.isArray(state.catalog) && state.catalog.length > 0) {
-    const localMatches = state.catalog.filter(inst => {
-      if (exFilter !== 'ALL' && inst.exchange !== exFilter && !inst.exchange.startsWith(exFilter)) return false;
-      if (segFilter !== 'ALL' && inst.segment !== segFilter) return false;
-      const sym = String(inst.symbol || '').toUpperCase();
-      const cleanSym = sym.replace(/-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i, '').trim();
-      const name = String(inst.displayName || '').toUpperCase();
-      const id = String(inst.instrumentId || '').trim();
-      return sym.includes(needle) || cleanSym.includes(needle) || name.includes(needle) || id === needle || id.includes(needle);
-    });
-
-    localMatches.sort((a, b) => {
-      const aId = String(a.instrumentId || '').trim();
-      const bId = String(b.instrumentId || '').trim();
-      if (aId === needle && bId !== needle) return -1;
-      if (bId === needle && aId !== needle) return 1;
-
-      const aSym = String(a.symbol || '').toUpperCase();
-      const bSym = String(b.symbol || '').toUpperCase();
-      const aClean = aSym.replace(/-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i, '').trim();
-      const bClean = bSym.replace(/-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i, '').trim();
-
-      const aExact = (aSym === needle || aClean === needle) ? 0 : 1;
-      const bExact = (bSym === needle || bClean === needle) ? 0 : 1;
-      if (aExact !== bExact) return aExact - bExact;
-
-      if (aClean !== bClean) return aClean.localeCompare(bClean);
-
-      // Within the same company: show NSEEQ first, then BSEEQ
-      if (a.exchange !== b.exchange) {
-        return a.exchange === 'NSEEQ' ? -1 : 1;
-      }
-
-      return aSym.localeCompare(bSym);
-    });
-
-    state.suggestions = localMatches.slice(0, 25);
+  // 1. Instant (<2ms) local search over pre-normalized in-memory catalog
+  if (normalizedCatalog.length > 0) {
+    state.suggestions = findLocalSuggestions(query, 25);
     renderSearchResults();
   }
 
-  // 2. Query backend asynchronously to guarantee full coverage
+  // 2. Debounced backend query with AbortController so typing fast never queues up server requests
   const request = ++state.searchRequest;
-  const params = new URLSearchParams({ q: query, exchange: state.filters.exchange, segment: state.filters.segment });
-  fetch(`/api/instruments?${params}`)
-    .then(res => res.ok ? res.json() : null)
-    .then(data => {
-      if (request !== state.searchRequest || !data || !Array.isArray(data.instruments)) return;
-      if (data.instruments.length > 0) {
-        state.suggestions = data.instruments.slice(0, 25);
-        renderSearchResults();
-      }
-    })
-    .catch(() => {});
+  state.searchTimer = setTimeout(() => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    state.searchAbortController = controller;
+    const params = new URLSearchParams({ q: query, exchange: state.filters.exchange, segment: state.filters.segment });
+    fetch(`/api/instruments?${params}`, controller ? { signal: controller.signal } : undefined)
+      .then(res => res.ok ? res.json() : null)
+      .then(data => {
+        if (request !== state.searchRequest || !data || !Array.isArray(data.instruments)) return;
+        if (data.instruments.length > 0) {
+          state.suggestions = data.instruments.slice(0, 25);
+          renderSearchResults();
+        }
+      })
+      .catch(() => {});
+  }, 140);
 }
 
 function renderNews() {
@@ -746,21 +784,35 @@ function setSession(session) {
 
 const CACHE_KEY = 'TT_TERMINAL_STATE_CACHE';
 let lastCacheSave = 0;
+let pendingCacheTimer = null;
 
-function saveStateToCache() {
+function saveStateToCache(immediate = false) {
   const now = Date.now();
-  if (now - lastCacheSave < 1000) return; // Throttle disk saves to max 1 per sec
-  lastCacheSave = now;
+  const elapsed = now - lastCacheSave;
+  // Trailing coalesce: high-frequency saves wait at least 1s, while watchlist mutations flush after paint
+  if (pendingCacheTimer && !immediate) return;
+  const delayMs = immediate ? 10 : Math.max(0, 1000 - elapsed);
 
-  try {
-    const payload = {
-      quotes: state.quotes,
-      watchlist: state.watchlist,
-      marketAnalysis: state.marketAnalysis,
-      timestamp: now
-    };
-    localStorage.setItem(CACHE_KEY, JSON.stringify(payload));
-  } catch (_) { /* ignore quota errors */ }
+  clearTimeout(pendingCacheTimer);
+  pendingCacheTimer = setTimeout(() => {
+    pendingCacheTimer = null;
+    lastCacheSave = Date.now();
+    try {
+      const ma = state.marketAnalysis || {};
+      const payload = {
+        quotes: state.quotes,
+        watchlist: state.watchlist,
+        marketAnalysis: {
+          highs: Array.isArray(ma.highs) ? ma.highs.slice(0, 100) : [],
+          lows: Array.isArray(ma.lows) ? ma.lows.slice(0, 100) : [],
+          gainers: Array.isArray(ma.gainers) ? ma.gainers.slice(0, 50) : [],
+          losers: Array.isArray(ma.losers) ? ma.losers.slice(0, 50) : [],
+        },
+        timestamp: lastCacheSave
+      };
+      localStorage.setItem(CACHE_KEY, JSON.stringify(payload));
+    } catch (_) { /* ignore quota errors */ }
+  }, delayMs);
 }
 
 function loadStateFromCache() {
@@ -794,9 +846,13 @@ function loadStateFromCache() {
 }
 
 function applyTerminalPayload(data) {
+  if (typeof data.watchlistVersion === 'number') {
+    state.watchlistVersion = Math.max(state.watchlistVersion || 0, data.watchlistVersion);
+  }
   if (Array.isArray(data.quotes)) state.quotes = data.quotes.map(quoteFromPrice);
   rebuildFrontendQuoteMaps();
   if (data.watchlist) state.watchlist = data.watchlist;
+  const hasAnalysisChange = Array.isArray(data.actionWatch) || Boolean(data.marketAnalysis);
   if (Array.isArray(data.actionWatch)) {
     state.actionWatch = data.actionWatch;
     rebuildSeenActionEvents();
@@ -807,8 +863,10 @@ function applyTerminalPayload(data) {
   setSession(data.session);
   if (state.selectedKey && !state.quotes.some((quote) => keyFor(quote) === state.selectedKey)) state.selectedKey = null;
   renderMarket();
-  renderAnalysis();
-  saveStateToCache();
+  if (hasAnalysisChange || !el('analysis-window')?.classList.contains('is-hidden')) {
+    renderAnalysis();
+  }
+  saveStateToCache(data.status === 'ok');
 }
 
 // ---------------------------------------------------------------------------
@@ -1265,7 +1323,17 @@ function handleWebSocketMessage(data) {
     case 'init':
     case 'tick':
     case 'watchlist':
-      // Apply full payload update
+      // Deduplicate self-triggered WS watchlist echo if HTTP mutation response already applied this version
+      if (data.type === 'watchlist' && typeof data.watchlistVersion === 'number' && data.watchlistVersion <= (state.watchlistVersion || 0)) {
+        break;
+      }
+      if (typeof data.watchlistVersion === 'number') {
+        state.watchlistVersion = data.type === 'init'
+          ? data.watchlistVersion
+          : Math.max(state.watchlistVersion || 0, data.watchlistVersion);
+      }
+
+      // Apply full or compact watchlist payload update
       if (Array.isArray(data.quotes)) state.quotes = data.quotes.map(quoteFromPrice);
       rebuildFrontendQuoteMaps();
       if (data.watchlist) state.watchlist = data.watchlist;
@@ -1632,9 +1700,31 @@ async function refreshQuotes(silent = false) {
 }
 
 async function addScrip() {
-  const instrument = state.selectedSuggestion || state.suggestions[0];
-  if (!instrument) { toast('Choose a symbol from the search results first.'); return; }
+  if (state.addingScrip) return;
+
+  let instrument = state.selectedSuggestion || state.suggestions[0];
+  const typedQuery = el('symbol-search')?.value?.trim() || '';
+
+  if (!instrument && typedQuery) {
+    instrument = findLocalSuggestions(typedQuery, 1)[0] || null;
+  }
+
+  const btn = el('add-scrip');
+  state.addingScrip = true;
+  if (btn) btn.disabled = true;
+
   try {
+    if (!instrument && typedQuery) {
+      const params = new URLSearchParams({ q: typedQuery, exchange: state.filters.exchange, segment: state.filters.segment });
+      const searchRes = await fetch(`/api/instruments?${params}`, { cache: 'no-store' });
+      if (searchRes.ok) {
+        const searchData = await searchRes.json();
+        instrument = Array.isArray(searchData?.instruments) ? searchData.instruments[0] : null;
+      }
+    }
+
+    if (!instrument) { toast('Choose a symbol from the search results first.'); return; }
+
     const response = await fetch('/api/watchlist', { 
       method: 'POST', 
       headers: { 'Content-Type': 'application/json' }, 
@@ -1648,7 +1738,12 @@ async function addScrip() {
     el('symbol-search').value = '';
     state.suggestions = []; state.selectedSuggestion = null; renderSearchResults();
     toast(`${instrument.symbol} added to the watchlist.`);
-  } catch (error) { toast(error.message); }
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    state.addingScrip = false;
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function removeScrip(key) {
