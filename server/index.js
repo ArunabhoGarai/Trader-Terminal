@@ -455,7 +455,7 @@ function createBrowserSession() {
   const quotes = watchlist.map(makeSimulationQuote);
   const session = {
     id: crypto.randomUUID(), accessToken: null, expiresAt: null, authenticatedAt: null, mode: 'SIMULATION', lastError: null,
-    watchlist, quotes, actionWatch: [], actionWatchDate: indiaTradingDate(),
+    watchlist, watchlistVersion: 1, quotes, actionWatch: [], actionWatchDate: indiaTradingDate(),
     // Per-instrument state for the action watch engine
     // Seed intradayRanges from LTP only (not OHLC high/low) so the monotonic breakout check starts clean
     intradayRanges: new Map(quotes.map((quote) => [instrumentKey(quote), { high: quote.lastPrice, low: quote.lastPrice, lastAlertHigh: null, lastAlertLow: null, lastAlertTime: 0 }])),
@@ -517,6 +517,8 @@ function loadGlobalState() {
 }
 
 let lastStateJson = '';
+let stateWriteChain = Promise.resolve();
+
 function saveGlobalState() {
   const session = browserSessions.get(GLOBAL_SESSION_ID);
   if (!session) return;
@@ -532,8 +534,11 @@ function saveGlobalState() {
   };
   const json = JSON.stringify(state);
   if (json !== lastStateJson) {
-    fs.writeFileSync(STATE_FILE, json, 'utf8');
     lastStateJson = json;
+    // Queue non-blocking disk writes sequentially so add/remove/reorder never block Express/WS loops
+    stateWriteChain = stateWriteChain
+      .then(() => fs.promises.writeFile(STATE_FILE, json, 'utf8'))
+      .catch((err) => console.warn('[STATE] Async write failed:', err.message));
   }
 }
 
@@ -569,7 +574,12 @@ function publicWatchlist(session) {
 }
 
 function terminalPayload(session) {
-  return { quotes: session.quotes, session: publicSession(session), watchlist: publicWatchlist(session), actionWatch: session.actionWatch, marketAnalysis: session.marketAnalysis, columnWidths: session.columnWidths || {} };
+  return { watchlistVersion: session.watchlistVersion || 0, quotes: session.quotes, session: publicSession(session), watchlist: publicWatchlist(session), actionWatch: session.actionWatch, marketAnalysis: session.marketAnalysis, columnWidths: session.columnWidths || {} };
+}
+
+function watchlistPayload(session, extra = {}) {
+  // Omit bulky actionWatch (up to 10k rows) & marketAnalysis on watchlist mutations so add/remove/reorder stay instant
+  return { status: 'ok', watchlistVersion: session.watchlistVersion || 0, quotes: session.quotes, session: publicSession(session), watchlist: publicWatchlist(session), columnWidths: session.columnWidths || {}, ...extra };
 }
 
 // ---------------------------------------------------------------------------
@@ -2074,6 +2084,7 @@ function syncCatalogWithNSEMaster() {
       updatedCount++;
     }
   }
+  searchIndexDirty = true;
   return updatedCount;
 }
 
@@ -2115,180 +2126,255 @@ async function contractsFor(code, forceRefresh = false) {
   }
 }
 
+// Pre-indexed catalog state for O(1) symbol resolution and <5ms search response times
+const SERIES_PRIORITY = ['-EQ', '-BE', '-SM', '-ST', '-BZ', '-E1', '-E2', ''];
+const CLEAN_SYM_REGEX = /-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i;
+let instrumentsByExchangeExactSym = new Map();
+let instrumentsByExchangeCleanSym = new Map();
+let instrumentsByAnyCleanSym = new Map();
+let searchableCatalogEntries = [];
+let cachedCatalogJson = null;
+let indexedInstrumentsSize = -1;
+let searchIndexDirty = true;
+
+function suffixRank(rawSym, cleanSym) {
+  for (let i = 0; i < SERIES_PRIORITY.length; i++) {
+    if (rawSym === cleanSym + SERIES_PRIORITY[i]) return i;
+  }
+  return SERIES_PRIORITY.length;
+}
+
+function rebuildInstrumentSearchIndex() {
+  const byExExact = new Map();
+  const byExClean = new Map();
+  const byAnyClean = new Map();
+  const entries = [];
+  const seenKeys = new Set();
+
+  const indexInst = (inst) => {
+    if (!inst) return;
+    const key = instrumentKey(inst);
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+
+    const ex = String(inst.exchange || 'NSEEQ').toUpperCase().trim();
+    const sym = String(inst.symbol || '').toUpperCase().trim();
+    const cleanSym = sym.replace(CLEAN_SYM_REGEX, '').trim();
+    const name = String(inst.displayName || inst.symbol || '').toUpperCase().trim();
+    const id = String(inst.instrumentId || '').trim();
+
+    entries.push({ inst, key, ex, sym, cleanSym, name, id });
+
+    if (!sym) return;
+    const exactKey = `${ex}:${sym}`;
+    if (!byExExact.has(exactKey)) byExExact.set(exactKey, inst);
+
+    const rank = suffixRank(sym, cleanSym);
+    const exCleanKey = `${ex}:${cleanSym}`;
+    const prevEx = byExClean.get(exCleanKey);
+    if (!prevEx || rank < prevEx.rank) {
+      byExClean.set(exCleanKey, { inst, rank });
+    }
+
+    const prevAny = byAnyClean.get(cleanSym);
+    // Prefer NSEEQ on ties when no preferred exchange is given
+    if (!prevAny || rank < prevAny.rank || (rank === prevAny.rank && ex === 'NSEEQ' && prevAny.ex !== 'NSEEQ')) {
+      byAnyClean.set(cleanSym, { inst, rank, ex });
+    }
+  };
+
+  for (const inst of knownInstruments.values()) indexInst(inst);
+  for (const inst of STATIC_CATALOG) indexInst(inst);
+
+  instrumentsByExchangeExactSym = byExExact;
+  instrumentsByExchangeCleanSym = new Map(Array.from(byExClean.entries(), ([k, v]) => [k, v.inst]));
+  instrumentsByAnyCleanSym = new Map(Array.from(byAnyClean.entries(), ([k, v]) => [k, v.inst]));
+  searchableCatalogEntries = entries;
+  cachedCatalogJson = null;
+  indexedInstrumentsSize = knownInstruments.size;
+  searchIndexDirty = false;
+}
+
+function ensureSearchIndex() {
+  if (searchIndexDirty || knownInstruments.size !== indexedInstrumentsSize) {
+    rebuildInstrumentSearchIndex();
+  }
+}
+
 async function searchInstruments(exchange, segment, query) {
   const needle = String(query || '').trim().toUpperCase();
   if (!needle) return [];
+
+  ensureSearchIndex();
 
   const requestedExchange = String(exchange || 'ALL').toUpperCase();
   const requestedSegment = String(segment || 'Equity').toUpperCase();
   const codes = requestedExchange === 'ALL'
     ? (requestedSegment === 'ALL' ? ['NSEEQ', 'BSEEQ', 'NSEFO', 'BSEFO'] : ['NSE', 'BSE'].map((value) => exchangeCode(value, segment)))
     : (requestedSegment === 'ALL' ? [exchangeCode(exchange, 'Equity'), exchangeCode(exchange, 'F&O')] : [exchangeCode(exchange, segment)]);
+  const codeSet = new Set(codes);
 
   const matches = [];
   const seen = new Set();
 
-  // 1. Instant 0ms search over pre-loaded in-memory knownInstruments (NSE & BSE)
-  for (const inst of knownInstruments.values()) {
-    if (!codes.includes(inst.exchange)) continue;
-    const sym = String(inst.symbol || '').toUpperCase();
-    const cleanSym = sym.replace(/-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i, '').trim();
-    const name = String(inst.displayName || inst.symbol || '').toUpperCase();
-    const id = String(inst.instrumentId || '').trim();
-
-    if (sym.includes(needle) || cleanSym.includes(needle) || name.includes(needle) || id === needle || id.includes(needle)) {
-      const key = `${inst.exchange}:${inst.instrumentId}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        matches.push(inst);
-      }
+  // 1 & 2. Single fast scan over pre-normalized knownInstruments + STATIC_CATALOG (zero per-row regexes)
+  for (const entry of searchableCatalogEntries) {
+    if (!codeSet.has(entry.ex)) continue;
+    if (
+      entry.sym.includes(needle) ||
+      entry.cleanSym.includes(needle) ||
+      entry.name.includes(needle) ||
+      entry.id === needle ||
+      entry.id.includes(needle)
+    ) {
+      seen.add(entry.key);
+      matches.push(entry);
     }
   }
 
-  // 2. Also check STATIC_CATALOG entries
-  for (const inst of STATIC_CATALOG) {
-    if (!codes.includes(inst.exchange)) continue;
-    const sym = String(inst.symbol || '').toUpperCase();
-    const cleanSym = sym.replace(/-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i, '').trim();
-    const name = String(inst.displayName || inst.symbol || '').toUpperCase();
-    const id = String(inst.instrumentId || '').trim();
-    if (sym.includes(needle) || cleanSym.includes(needle) || name.includes(needle) || id === needle) {
-      const key = `${inst.exchange}:${inst.instrumentId}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        matches.push(inst);
-      }
-    }
-  }
+  // 3. O(1)-indexed lookup across freshly downloaded NSE Master listings for newly released stocks
+  const wantNse = codeSet.has('NSEEQ') || codeSet.has('NSE');
+  const wantBse = codeSet.has('BSEEQ') || codeSet.has('BSE');
+  if (wantNse || wantBse) {
+    const nseSymbols = nseMaster.getAllSymbols();
+    for (const listing of nseSymbols) {
+      if (!listing || !listing.symbol) continue;
+      const sym = String(listing.symbol).toUpperCase().trim();
+      const name = String(listing.companyName || '').toUpperCase().trim();
+      if (!sym.includes(needle) && !name.includes(needle)) continue;
 
-  // 3. Search freshly downloaded NSE Master listings for any newly released stocks
-  const nseSymbols = nseMaster.getAllSymbols();
-  for (const listing of nseSymbols) {
-    if (!listing || !listing.symbol) continue;
-    const sym = String(listing.symbol).toUpperCase().trim();
-    const name = String(listing.companyName || '').toUpperCase().trim();
-    
-    if (sym.includes(needle) || name.includes(needle)) {
-      // Find on NSE if requested
-      if (codes.includes('NSEEQ') || codes.includes('NSE')) {
-        const existingNse = findInstrumentBySymbol(sym, 'NSEEQ');
+      if (wantNse) {
+        const existingNse = findInstrumentBySymbol(sym, 'NSEEQ', false);
         if (existingNse) {
-          const key = `${existingNse.exchange}:${existingNse.instrumentId}`;
+          const key = instrumentKey(existingNse);
           if (!seen.has(key)) {
             seen.add(key);
             if (listing.companyName && (!existingNse.displayName || existingNse.displayName === existingNse.symbol)) {
               existingNse.displayName = listing.companyName;
             }
-            matches.push(existingNse);
+            const symU = String(existingNse.symbol || '').toUpperCase();
+            matches.push({
+              inst: existingNse,
+              key,
+              ex: String(existingNse.exchange || 'NSEEQ').toUpperCase(),
+              sym: symU,
+              cleanSym: symU.replace(CLEAN_SYM_REGEX, '').trim(),
+              name: String(existingNse.displayName || existingNse.symbol || '').toUpperCase(),
+              id: String(existingNse.instrumentId || '').trim(),
+            });
           }
         }
       }
-      // Also find on BSE if requested
-      if (codes.includes('BSEEQ') || codes.includes('BSE')) {
-        const existingBse = findInstrumentBySymbol(sym, 'BSEEQ');
+
+      if (wantBse) {
+        const existingBse = findInstrumentBySymbol(sym, 'BSEEQ', false);
         if (existingBse) {
-          const key = `${existingBse.exchange}:${existingBse.instrumentId}`;
+          const key = instrumentKey(existingBse);
           if (!seen.has(key)) {
             seen.add(key);
             if (listing.companyName && (!existingBse.displayName || existingBse.displayName === existingBse.symbol)) {
               existingBse.displayName = listing.companyName;
             }
-            matches.push(existingBse);
+            const symU = String(existingBse.symbol || '').toUpperCase();
+            matches.push({
+              inst: existingBse,
+              key,
+              ex: String(existingBse.exchange || 'BSEEQ').toUpperCase(),
+              sym: symU,
+              cleanSym: symU.replace(CLEAN_SYM_REGEX, '').trim(),
+              name: String(existingBse.displayName || existingBse.symbol || '').toUpperCase(),
+              id: String(existingBse.instrumentId || '').trim(),
+            });
           }
         }
       }
     }
   }
 
-  // 4. Multi-level relevance scoring: Exact Token > Exact Symbol > StartsWith > Name match > Substring
-  function getScore(inst) {
-    const sym = String(inst.symbol || '').toUpperCase();
-    const cleanSym = sym.replace(/-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i, '').trim();
-    const name = String(inst.displayName || inst.symbol || '').toUpperCase();
-    const id = String(inst.instrumentId || '').trim();
-
-    if (id === needle) return 0; // Exact security token/code (e.g. 544937)
-    if (cleanSym === needle || sym === needle) return 10; // Exact symbol match
-    if (sym.startsWith(needle) || cleanSym.startsWith(needle)) return 20; // Symbol prefix
-    if (name === needle) return 30; // Exact company name
-    if (name.startsWith(needle)) return 40; // Company name prefix (e.g. National Stock Exchange...)
-    if (name.includes(needle)) return 50; // Company name substring
-    if (sym.includes(needle)) return 60; // Symbol substring
-    if (id.includes(needle)) return 70; // Token substring
-    return 80;
+  // 4. Bucketed multi-level scoring: sorts only the lowest score tiers needed for top 25
+  const buckets = [[], [], [], [], [], [], [], [], []]; // scores 0,10,20,30,40,50,60,70,80 -> index score/10
+  for (const m of matches) {
+    let tier = 8;
+    if (m.id === needle) tier = 0;
+    else if (m.cleanSym === needle || m.sym === needle) tier = 1;
+    else if (m.sym.startsWith(needle) || m.cleanSym.startsWith(needle)) tier = 2;
+    else if (m.name === needle) tier = 3;
+    else if (m.name.startsWith(needle)) tier = 4;
+    else if (m.name.includes(needle)) tier = 5;
+    else if (m.sym.includes(needle)) tier = 6;
+    else if (m.id.includes(needle)) tier = 7;
+    buckets[tier].push(m);
   }
 
-  matches.sort((a, b) => {
-    const scoreA = getScore(a);
-    const scoreB = getScore(b);
-    if (scoreA !== scoreB) return scoreA - scoreB;
-
-    // Group matching scrips by clean base symbol so NSE and BSE appear side-by-side!
-    const aClean = String(a.symbol || '').toUpperCase().replace(/-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i, '').trim();
-    const bClean = String(b.symbol || '').toUpperCase().replace(/-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i, '').trim();
-
-    if (aClean !== bClean) {
-      return aClean.localeCompare(bClean);
+  const compareWithinTier = (a, b) => {
+    if (a.cleanSym !== b.cleanSym) return a.cleanSym.localeCompare(b.cleanSym);
+    if (a.ex !== b.ex) {
+      if (a.ex === 'NSEEQ') return -1;
+      if (b.ex === 'NSEEQ') return 1;
+      return a.ex.localeCompare(b.ex);
     }
+    return a.sym.localeCompare(b.sym);
+  };
 
-    // Within the same company: show NSEEQ first, then BSEEQ
-    if (a.exchange !== b.exchange) {
-      if (a.exchange === 'NSEEQ') return -1;
-      if (b.exchange === 'NSEEQ') return 1;
-      return a.exchange.localeCompare(b.exchange);
+  const topResults = [];
+  for (const bucket of buckets) {
+    if (bucket.length === 0) continue;
+    bucket.sort(compareWithinTier);
+    for (const m of bucket) {
+      topResults.push(m.inst);
+      if (topResults.length >= 25) return topResults;
     }
+  }
 
-    const aSym = String(a.symbol || '').toUpperCase();
-    const bSym = String(b.symbol || '').toUpperCase();
-    return aSym.localeCompare(bSym);
-  });
-
-  return matches.slice(0, 25);
+  return topResults;
 }
 
 function knownInstrument(exchange, instrumentId) {
   return knownInstruments.get(instrumentKey({ exchange, instrumentId }));
 }
 
-function findInstrumentBySymbol(symbol, preferredExchange = null) {
+function findInstrumentBySymbol(symbol, preferredExchange = null, allowFallback = true) {
   if (!symbol) return null;
+  ensureSearchIndex();
+
   const rawSym = String(symbol).toUpperCase().trim();
-  const cleanSym = rawSym.replace(/-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i, '').trim();
+  const cleanSym = rawSym.replace(CLEAN_SYM_REGEX, '').trim();
   const resolvedSym = nseMaster.resolveNSESymbol(cleanSym) || nseMaster.resolveNSESymbol(rawSym);
-  
-  const targetBases = new Set([
-    cleanSym,
-    rawSym,
-    resolvedSym ? resolvedSym.toUpperCase().replace(/-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i, '').trim() : null
-  ].filter(Boolean));
+  const resolvedClean = resolvedSym ? String(resolvedSym).toUpperCase().replace(CLEAN_SYM_REGEX, '').trim() : null;
 
-  // Priority series/suffixes to try: EQ first, then BE, SM, ST, BZ, E1, E2, or exact raw symbol
-  const suffixes = ['-EQ', '-BE', '-SM', '-ST', '-BZ', '-E1', '-E2', ''];
+  const targetBases = [];
+  if (cleanSym) targetBases.push(cleanSym);
+  if (rawSym && rawSym !== cleanSym) targetBases.push(rawSym);
+  if (resolvedClean && !targetBases.includes(resolvedClean)) targetBases.push(resolvedClean);
 
-  // Pass 1: exact matches
+  const exFilter = preferredExchange ? String(preferredExchange).toUpperCase().trim() : null;
+  const searchExchanges = exFilter ? [exFilter] : ['NSEEQ', 'BSEEQ'];
+
+  // Pass 1: O(1) exact exchange+suffix lookups
   for (const base of targetBases) {
-    for (const suf of suffixes) {
+    for (const suf of SERIES_PRIORITY) {
       const candidateSym = base + suf;
-      for (const inst of knownInstruments.values()) {
-        if (preferredExchange && inst.exchange !== preferredExchange) continue;
-        const instSym = String(inst.symbol || '').toUpperCase().trim();
-        if (instSym === candidateSym) return inst;
+      for (const ex of searchExchanges) {
+        const hit = instrumentsByExchangeExactSym.get(`${ex}:${candidateSym}`);
+        if (hit) return hit;
       }
     }
   }
 
-  // Pass 2: fallback matching ignoring suffix differences
+  // Pass 2: O(1) clean-symbol fallback within target exchange(s)
   for (const base of targetBases) {
-    for (const inst of knownInstruments.values()) {
-      if (preferredExchange && inst.exchange !== preferredExchange) continue;
-      const instSym = String(inst.symbol || '').toUpperCase().replace(/-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i, '').trim();
-      if (instSym === base) return inst;
+    if (exFilter) {
+      const hit = instrumentsByExchangeCleanSym.get(`${exFilter}:${base}`);
+      if (hit) return hit;
+    } else {
+      const hit = instrumentsByAnyCleanSym.get(base);
+      if (hit) return hit;
     }
   }
 
-  // Pass 3: if preferredExchange was given and not found, try any exchange
-  if (preferredExchange) {
-    return findInstrumentBySymbol(symbol, null);
+  // Pass 3: optional fallback across any exchange if caller did not restrict strictly
+  if (exFilter && allowFallback) {
+    return findInstrumentBySymbol(symbol, null, false);
   }
 
   return null;
@@ -2524,8 +2610,12 @@ app.get('/api/instruments', async (req, res) => {
 });
 
 app.get('/api/instruments/catalog', (req, res) => {
-  const instruments = Array.from(knownInstruments.values()).map(publicInstrument);
-  res.json({ count: instruments.length, instruments });
+  ensureSearchIndex();
+  if (!cachedCatalogJson) {
+    const instruments = Array.from(knownInstruments.values()).map(publicInstrument);
+    cachedCatalogJson = JSON.stringify({ count: instruments.length, instruments });
+  }
+  res.type('application/json').send(cachedCatalogJson);
 });
 
 // ---------------------------------------------------------------------------
@@ -2734,6 +2824,7 @@ app.post('/api/watchlist', (req, res) => {
   const next = makeInstrument([symbol || 'UNKNOWN', instrumentId, basePrice || 100, exchange, segment || 'Equity', displayName]);
   session.watchlist.push(next);
   session.quotes.push(session.mode === 'LIVE' ? makeEmptyLiveQuote(next, session.watchlist.length - 1) : makeSimulationQuote(next, session.watchlist.length - 1));
+  session.watchlistVersion = (session.watchlistVersion || 0) + 1;
   rebuildQuoteIndex(session);
   saveGlobalState();
 
@@ -2743,11 +2834,11 @@ app.post('/api/watchlist', (req, res) => {
     iiflStream.subscribe([`${ex}/${String(instrumentId).trim()}`]);
   }
 
-  // Instant 0ms response to client
-  res.status(201).json(terminalPayload(session));
+  // Instant 0ms compact response to client (omits multi-MB actionWatch/marketAnalysis snapshots)
+  res.status(201).json(watchlistPayload(session));
 
-  // Broadcast watchlist update immediately and fetch single scrip snapshot cleanly in background
-  broadcastToSession(session, { type: 'watchlist', quotes: session.quotes, watchlist: publicWatchlist(session), actionWatch: session.actionWatch, session: publicSession(session), serverTimeMs: Date.now() }, { priority: true });
+  // Broadcast compact watchlist delta to synced tabs cleanly & fetch initial live quote in background
+  broadcastToSession(session, { type: 'watchlist', watchlistVersion: session.watchlistVersion, quotes: session.quotes, watchlist: publicWatchlist(session), session: publicSession(session), serverTimeMs: Date.now() }, { priority: true });
   if (session.mode === 'LIVE') {
     fetchSingleWatchlistQuote(session, next).catch(() => {});
   }
@@ -2761,6 +2852,7 @@ app.delete('/api/watchlist/:exchange/:instrumentId', (req, res) => {
   session.watchlist.splice(index, 1);
   session.quotes.splice(index, 1);
   session.intradayRanges.delete(key);
+  session.watchlistVersion = (session.watchlistVersion || 0) + 1;
   rebuildQuoteIndex(session);
   saveGlobalState();
 
@@ -2770,9 +2862,9 @@ app.delete('/api/watchlist/:exchange/:instrumentId', (req, res) => {
     iiflStream.unsubscribe([`${ex}/${String(req.params.instrumentId).trim()}`]);
   }
 
-  // Notify WebSocket clients
-  broadcastToSession(session, { type: 'watchlist', quotes: session.quotes, watchlist: publicWatchlist(session), actionWatch: session.actionWatch, session: publicSession(session), serverTimeMs: Date.now() }, { priority: true });
-  res.json(terminalPayload(session));
+  // Notify WebSocket clients with compact payload
+  broadcastToSession(session, { type: 'watchlist', watchlistVersion: session.watchlistVersion, quotes: session.quotes, watchlist: publicWatchlist(session), session: publicSession(session), serverTimeMs: Date.now() }, { priority: true });
+  res.json(watchlistPayload(session));
 });
 
 // Debug endpoint to fetch live raw IIFL payload directly
@@ -2818,12 +2910,13 @@ app.post('/api/watchlist/reorder', (req, res) => {
 
   session.watchlist = nextWatchlist;
   session.quotes = nextQuotes;
+  session.watchlistVersion = (session.watchlistVersion || 0) + 1;
   rebuildQuoteIndex(session);
   saveGlobalState();
 
   // Notify WebSocket clients
-  broadcastToSession(session, { type: 'watchlist', quotes: session.quotes, watchlist: publicWatchlist(session), actionWatch: session.actionWatch, session: publicSession(session), serverTimeMs: Date.now() }, { priority: true });
-  res.json(terminalPayload(session));
+  broadcastToSession(session, { type: 'watchlist', watchlistVersion: session.watchlistVersion, quotes: session.quotes, watchlist: publicWatchlist(session), session: publicSession(session), serverTimeMs: Date.now() }, { priority: true });
+  res.json(watchlistPayload(session));
 });
 
 function parseIIFLHistoricalCandles(rawResult, isIntraday) {
@@ -3192,6 +3285,7 @@ server.listen(CONFIG.port, CONFIG.host, async () => {
   }
 
   syncCatalogWithNSEMaster();
+  ensureSearchIndex();
   console.log(`[IIFL Catalog] ✅ Successfully pre-loaded contracts into memory (Total Catalog size: ${knownInstruments.size} instruments across NSE & BSE).`);
 
   // STEP 2: Safely launch background services only after Equity Catalog is ready
