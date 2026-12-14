@@ -59,6 +59,9 @@ class IIFLMarketDataStream extends EventEmitter {
     this.subscribedTopics = new Set();
     this.reconnectTimer = null;
     this.isExplicitDisconnect = false;
+    this.lastMessageAt = 0;
+    this.lastQuoteAt = 0;
+    this.packetCount = 0;
 
     // Official IIFL topic prefixes
     this.TOPIC_MW = 'prod/marketfeed/mw/v1/';
@@ -77,15 +80,26 @@ class IIFLMarketDataStream extends EventEmitter {
    * @param {string} userSessionToken - Active session token from IIFL login
    */
   connect(userSessionToken) {
+    const prevToken = this.token;
     if (userSessionToken) this.token = userSessionToken;
     if (!this.token) {
       console.warn('[IIFL STREAM] ⚠️ Cannot connect: userSession token is missing.');
       return;
     }
 
-    if (this.client && this.isConnected) {
+    if (this.client && this.isConnected && (!userSessionToken || prevToken === userSessionToken)) {
       console.log('[IIFL STREAM] ℹ️ Already connected to bridge.');
       return;
+    }
+
+    // Tear down any existing or reconnecting client cleanly before creating a new socket
+    if (this.client) {
+      try {
+        this.client.removeAllListeners();
+        this.client.end(true);
+      } catch (_) {}
+      this.client = null;
+      this.isConnected = false;
     }
 
     this.isExplicitDisconnect = false;
@@ -103,7 +117,7 @@ class IIFLMarketDataStream extends EventEmitter {
       protocolVersion: 4, // MQTT v3.1.1
       clean: true,
       keepalive: 20,
-      reconnectPeriod: 5000,
+      reconnectPeriod: 2000,
       connectTimeout: 15000,
       rejectUnauthorized: false,
     };
@@ -113,6 +127,8 @@ class IIFLMarketDataStream extends EventEmitter {
 
       this.client.on('connect', (connack) => {
         this.isConnected = true;
+        this.lastMessageAt = Date.now();
+        try { this.client.stream?.setNoDelay?.(true); } catch (_) {}
         console.log('[IIFL STREAM] ✅ Connected to IIFL Market Data Stream Bridge (CONNACK Success).');
         this.emit('connected', connack);
 
@@ -175,7 +191,10 @@ class IIFLMarketDataStream extends EventEmitter {
         fullTopics.push(this.TOPIC_STATUS + clean);
         fullTopics.push(this.TOPIC_UPPER_CIRCUIT + clean);
         fullTopics.push(this.TOPIC_LOWER_CIRCUIT + clean);
-      } else if (clean.includes('999920000') || clean.includes('999920005') || clean.includes('999901') || clean.includes('26000') || clean.includes('26009')) {
+      } else if (
+        clean.endsWith('/999920000') || clean.endsWith('/999920005') ||
+        clean.endsWith('/999901') || clean.endsWith('/26000') || clean.endsWith('/26009')
+      ) {
         // Indices
         fullTopics.push(this.TOPIC_INDEX + clean);
         fullTopics.push(this.TOPIC_MW + clean);
@@ -242,7 +261,10 @@ class IIFLMarketDataStream extends EventEmitter {
     this.isExplicitDisconnect = true;
     this.isConnected = false;
     if (this.client) {
-      this.client.end(true);
+      try {
+        this.client.removeAllListeners();
+        this.client.end(true);
+      } catch (_) {}
       this.client = null;
     }
     console.log('[IIFL STREAM] 🛑 Disconnected from stream.');
@@ -256,8 +278,11 @@ class IIFLMarketDataStream extends EventEmitter {
       buffer = Buffer.from(buffer);
     }
 
+    const nowMs = Date.now();
+    this.lastMessageAt = nowMs;
+    this.packetCount++;
+
     const topicStr = String(topic).toLowerCase().trim();
-    const len = buffer.length;
 
     try {
       if (topicStr.includes('/mw/') || topicStr.includes('/index/')) {
@@ -265,6 +290,7 @@ class IIFLMarketDataStream extends EventEmitter {
         const subTopic = topicStr.split('v1/')[1] || '';
         const quote = parseMarketFeed(buffer, subTopic);
         if (quote) {
+          this.lastQuoteAt = nowMs;
           this.emit('quote', quote);
         }
       } else if (topicStr.includes('/high52week/')) {
@@ -373,13 +399,15 @@ function parseMarketFeed(buffer, subTopic = '') {
     exchangeTime = new Date(lastTradedTime * 1000).toISOString();
   }
 
-  const receivedAt = new Date().toISOString();
+  const nowMs = Date.now();
+  const receivedAt = new Date(nowMs).toISOString();
 
   return {
     exchange,
     instrumentId,
     lastPrice: ltp,
     pctChange,
+    diff,
     close,
     open,
     high,
@@ -397,6 +425,7 @@ function parseMarketFeed(buffer, subTopic = '') {
     bids,
     asks,
     priceDivisor,
+    receivedAtMs: nowMs,
     updatedAt: receivedAt
   };
 }

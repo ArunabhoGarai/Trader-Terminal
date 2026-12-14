@@ -194,11 +194,56 @@ function indiaTimeString() {
 }
 
 function isMarketOpen() {
-  // NSE continuous trading: 09:15 – 15:30 IST
+  // NSE/BSE continuous trading: 09:15 – 15:30 IST
   const now = new Date();
-  const ist = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
-  const hhmm = ist.getHours() * 100 + ist.getMinutes();
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata',
+    hour: 'numeric', minute: 'numeric', hour12: false
+  }).formatToParts(now);
+  const h = parseInt(parts.find(p => p.type === 'hour')?.value || '0', 10);
+  const m = parseInt(parts.find(p => p.type === 'minute')?.value || '0', 10);
+  const hhmm = h * 100 + m;
   return hhmm >= 915 && hhmm <= 1530;
+}
+
+function rebuildQuoteIndex(session) {
+  if (!session) return;
+  const byKey = new Map();
+  const byId = new Map();
+  if (Array.isArray(session.quotes)) {
+    for (let i = 0; i < session.quotes.length; i++) {
+      const q = session.quotes[i];
+      if (!q) continue;
+      const k = instrumentKey(q);
+      if (k && !byKey.has(k)) byKey.set(k, i);
+      const idStr = String(q.instrumentId || '').trim();
+      if (idStr && !byId.has(idStr)) byId.set(idStr, i);
+    }
+  }
+  session.quotesByKey = byKey;
+  session.quotesById = byId;
+}
+
+function findQuoteIndex(session, exchange, instId, cleanSym) {
+  if (!session || !Array.isArray(session.quotes)) return -1;
+  if (!session.quotesByKey) rebuildQuoteIndex(session);
+  const ex = exchangeCode(exchange || 'NSEEQ', 'Equity');
+  const idStr = String(instId || '').trim();
+  if (idStr) {
+    const exact = session.quotesByKey.get(`${ex}:${idStr}`);
+    if (exact !== undefined) return exact;
+    const byIdIdx = session.quotesById.get(idStr);
+    if (byIdIdx !== undefined) return byIdIdx;
+  }
+  if (cleanSym) {
+    return session.quotes.findIndex(q => {
+      const qEx = exchangeCode(q.exchange || 'NSEEQ', q.segment);
+      if (exchange && qEx !== ex) return false;
+      const qClean = String(q.symbol || '').replace(/-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i, '').toUpperCase().trim();
+      return qClean === cleanSym;
+    });
+  }
+  return -1;
 }
 
 // ---------------------------------------------------------------------------
@@ -408,7 +453,7 @@ function quoteFromPayload(raw, fallback, position) {
 function createBrowserSession() {
   const watchlist = DEFAULT_WATCHLIST.map((instrument) => ({ ...instrument }));
   const quotes = watchlist.map(makeSimulationQuote);
-  return {
+  const session = {
     id: crypto.randomUUID(), accessToken: null, expiresAt: null, authenticatedAt: null, mode: 'SIMULATION', lastError: null,
     watchlist, quotes, actionWatch: [], actionWatchDate: indiaTradingDate(),
     // Per-instrument state for the action watch engine
@@ -418,6 +463,8 @@ function createBrowserSession() {
     wsClients: new Set(),
     marketAnalysis: { highs: [], lows: [], gainers: [], losers: [] },
   };
+  rebuildQuoteIndex(session);
+  return session;
 }
 
 const STATE_FILE = path.join(__dirname, 'terminal_state.json');
@@ -451,6 +498,7 @@ function loadGlobalState() {
 
       // Rebuild initial quotes matching the loaded watchlist - always start with valid simulation quotes so prices are NEVER 0/blank
       session.quotes = session.watchlist.map((inst, idx) => makeSimulationQuote(inst, idx));
+      rebuildQuoteIndex(session);
 
       // NEVER restore actionWatch or intradayRanges from disk.
       // Always start fresh on boot — the first live tick from IIFL anchors the current
@@ -557,6 +605,8 @@ function isMarketHours() {
 //   return totalMins < (8 * 60 + 15);
 // }
 
+let actionWatchEventSeq = 0;
+
 function updateActionWatch(session, nextQuotes) {
   const today = indiaTradingDate();
   if (session.actionWatchDate !== today) {
@@ -572,11 +622,14 @@ function updateActionWatch(session, nextQuotes) {
     return [];
   }
 
-  // Pre-build set of watchlist instrumentIds & clean symbols for strict O(1) membership check
+  // Pre-build set of watchlist keys, instrumentIds & clean symbols for strict O(1) membership check
+  const watchKeySet = new Set();
   const watchInstSet = new Set();
   const watchSymSet = new Set();
 
   (session.watchlist || []).forEach(w => {
+    const wk = instrumentKey(w);
+    if (wk) watchKeySet.add(wk);
     if (w.instrumentId) watchInstSet.add(String(w.instrumentId).trim());
     if (w.symbol) {
       const raw = String(w.symbol).toUpperCase().trim();
@@ -590,23 +643,25 @@ function updateActionWatch(session, nextQuotes) {
   const newEvents = [];
 
   for (const quote of nextQuotes) {
+    const key = instrumentKey(quote);
     const instId = String(quote.instrumentId || '').trim();
     const rawSym = String(quote.symbol || '').toUpperCase().trim();
     const cleanSym = rawSym.replace(/-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i, '').trim();
 
     // STRICT: Only process breakout alerts for scrips in the active Market Watch!
-    const isWatched = (instId && watchInstSet.has(instId)) ||
-                      (rawSym && watchSymSet.has(rawSym)) ||
-                      (cleanSym && watchSymSet.has(cleanSym));
+    const isWatched = (key && watchKeySet.has(key)) ||
+                      (!quote.exchange && instId && watchInstSet.has(instId)) ||
+                      (!instId && rawSym && watchSymSet.has(rawSym)) ||
+                      (!instId && cleanSym && watchSymSet.has(cleanSym));
     if (!isWatched) {
       continue;
     }
 
-    const key = instrumentKey(quote);
     const ltp = quote.lastPrice;
     if (!ltp || ltp <= 0) continue;
 
-    const priorRange = session.intradayRanges.get(key) || (instId ? session.intradayRanges.get(instId) : null) || (cleanSym ? session.intradayRanges.get(cleanSym) : null);
+    // Strictly isolate intraday ranges by exchange:instrumentId (so NSE and BSE stocks of the same company never collide)
+    const priorRange = session.intradayRanges.get(key) || (!quote.exchange && instId ? session.intradayRanges.get(instId) : null);
     const previousClose = number(quote.close, 0);
 
     const dayHigh = number(quote.high, 0);
@@ -625,8 +680,6 @@ function updateActionWatch(session, nextQuotes) {
         lastAlertTime: 0,
       };
       session.intradayRanges.set(key, initialRange);
-      if (instId) session.intradayRanges.set(instId, initialRange);
-      if (cleanSym) session.intradayRanges.set(cleanSym, initialRange);
       continue;
     }
 
@@ -636,18 +689,15 @@ function updateActionWatch(session, nextQuotes) {
 
     const isNewHigh = currentHigh > priorRange.high;
     const isNewLow = currentLow > 0 && currentLow < priorRange.low;
-    const eventPrice = isNewHigh ? currentHigh : (isNewLow ? currentLow : ltp);
 
     // Sentiment: LTP vs previous day's close
     const direction = previousClose > 0 && ltp < previousClose ? 'down' : 'up';
 
     if (isNewHigh || isNewLow) {
-      const status = isNewHigh ? 'New High' : 'New Low';
-
       let sym = quote.symbol;
       if (!sym) {
-        const inst = knownInstrument(quote.exchange, quote.instrumentId) || 
-                     knownInstruments.get(`NSEEQ:${quote.instrumentId}`) || 
+        const inst = knownInstrument(quote.exchange, quote.instrumentId) ||
+                     knownInstruments.get(`NSEEQ:${quote.instrumentId}`) ||
                      knownInstruments.get(`BSEEQ:${quote.instrumentId}`);
         if (inst && inst.symbol) sym = inst.symbol;
         else {
@@ -668,48 +718,53 @@ function updateActionWatch(session, nextQuotes) {
 
       const now = new Date();
       const nowISO = now.toISOString();
+      const nowTimeStr = indiaTimeString();
       const exchangeTimeISO = quote.exchangeTime || null;
 
-      const event = {
-        instrumentId: String(quote.instrumentId),
-        symbol: sym || `TOKEN-${quote.instrumentId}`,
-        exchange: quote.exchange || 'NSEEQ',
-        segment: quote.segment || segmentLabel(quote.exchange || 'NSEEQ'),
-        status,
-        lastPrice: eventPrice,
-        close: previousClose,
-        week52High: w52High,
-        week52Low: w52Low,
-        direction,
-        timestamp: nowISO,
-        time: indiaTimeString(),
-        exchangeTime: exchangeTimeISO,
+      const emitBreakout = (status, eventPrice) => {
+        const event = {
+          id: `${key}:${status}:${eventPrice}:${++actionWatchEventSeq}`,
+          instrumentId: String(quote.instrumentId),
+          symbol: sym || `TOKEN-${quote.instrumentId}`,
+          exchange: quote.exchange || 'NSEEQ',
+          segment: quote.segment || segmentLabel(quote.exchange || 'NSEEQ'),
+          status,
+          lastPrice: eventPrice,
+          close: previousClose,
+          week52High: w52High,
+          week52Low: w52Low,
+          direction,
+          timestamp: nowISO,
+          time: nowTimeStr,
+          exchangeTime: exchangeTimeISO,
+        };
+
+        // Diagnostic: log IIFL broker delivery latency
+        if (exchangeTimeISO) {
+          const latencyMs = now.getTime() - new Date(exchangeTimeISO).getTime();
+          if (latencyMs > 5000) {
+            console.warn(`[ACTION WATCH] ⚠️ IIFL delayed delivery: ${sym || instId} ${status} @ ₹${eventPrice} — Exchange time: ${exchangeTimeISO}, Received: ${nowISO} (${(latencyMs / 1000).toFixed(1)}s late)`);
+          }
+        }
+
+        newEvents.push(event);
+        session.actionWatch.unshift(event);
+        if (session.actionWatch.length > ACTION_WATCH_LIMIT) session.actionWatch.length = ACTION_WATCH_LIMIT;
       };
 
-      // Diagnostic: log IIFL broker delivery latency
-      if (exchangeTimeISO) {
-        const latencyMs = now.getTime() - new Date(exchangeTimeISO).getTime();
-        if (latencyMs > 5000) {
-          console.warn(`[ACTION WATCH] ⚠️ IIFL delayed delivery: ${sym || instId} ${status} @ ₹${eventPrice} — Exchange time: ${exchangeTimeISO}, Received: ${nowISO} (${(latencyMs / 1000).toFixed(1)}s late)`);
-        }
-      }
-
-      newEvents.push(event);
-      session.actionWatch.unshift(event);
-      if (session.actionWatch.length > ACTION_WATCH_LIMIT) session.actionWatch.length = ACTION_WATCH_LIMIT;
+      if (isNewHigh) emitBreakout('New High', currentHigh);
+      if (isNewLow) emitBreakout('New Low', currentLow);
     }
 
-    // Update tracked session range across key, instId, and cleanSym
+    // Update tracked session range strictly by canonical key
     const updatedRange = {
       high: Math.max(priorRange.high, currentHigh),
       low: Math.min(priorRange.low, currentLow > 0 ? currentLow : priorRange.low),
-      lastAlertHigh: isNewHigh ? eventPrice : (priorRange.lastAlertHigh || null),
-      lastAlertLow: isNewLow ? eventPrice : (priorRange.lastAlertLow || null),
+      lastAlertHigh: isNewHigh ? currentHigh : (priorRange.lastAlertHigh || null),
+      lastAlertLow: isNewLow ? currentLow : (priorRange.lastAlertLow || null),
       lastAlertTime: (isNewHigh || isNewLow) ? Date.now() : (priorRange.lastAlertTime || 0),
     };
     session.intradayRanges.set(key, updatedRange);
-    if (instId) session.intradayRanges.set(instId, updatedRange);
-    if (cleanSym) session.intradayRanges.set(cleanSym, updatedRange);
   }
 
   return newEvents;
@@ -869,22 +924,14 @@ function handleIncomingStreamQuote(session, streamQuote) {
     }
   }
 
-  // 2. Update session.quotes in-place if in active watchlist
+  // 2. Update session.quotes in-place in O(1) if in active watchlist
   let quoteUpdated = false;
   let currentQ = null;
   if (Array.isArray(session.quotes)) {
     const streamInstId = String(streamQuote.instrumentId || '').trim();
     const streamCleanSym = String(streamQuote.symbol || '').replace(/-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i, '').toUpperCase().trim();
 
-    const qIdx = session.quotes.findIndex(q => {
-      const qInstId = String(q.instrumentId || '').trim();
-      if (qInstId && streamInstId && qInstId === streamInstId) return true;
-      if (q.symbol && streamCleanSym) {
-        const qClean = String(q.symbol).replace(/-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i, '').toUpperCase().trim();
-        if (qClean === streamCleanSym) return true;
-      }
-      return false;
-    });
+    const qIdx = findQuoteIndex(session, streamQuote.exchange, streamInstId, streamCleanSym);
 
     if (qIdx >= 0) {
       const existing = session.quotes[qIdx];
@@ -904,8 +951,11 @@ function handleIncomingStreamQuote(session, streamQuote) {
       let new52High = streamQuote.week52High > 0 ? streamQuote.week52High : prev52High;
       let new52Low = streamQuote.week52Low > 0 ? streamQuote.week52Low : prev52Low;
 
-      const liveHigh = Math.max(streamQuote.high || 0, streamQuote.lastPrice || 0, existing.high || 0);
-      const liveLow = Math.min(streamQuote.low > 0 ? streamQuote.low : (streamQuote.lastPrice || 999999), existing.low > 0 ? existing.low : (streamQuote.lastPrice || 999999));
+      const liveHigh = Math.max(streamQuote.high || 0, streamQuote.lastPrice || 0, (!existing.isSimulation && existing.high) || 0);
+      const liveLow = Math.min(
+        streamQuote.low > 0 ? streamQuote.low : (streamQuote.lastPrice || 999999),
+        (!existing.isSimulation && existing.low > 0) ? existing.low : (streamQuote.lastPrice || 999999)
+      );
 
       if (new52High > 0 && liveHigh > new52High) new52High = liveHigh;
       if (new52Low > 0 && liveLow > 0 && liveLow < new52Low) new52Low = liveLow;
@@ -913,13 +963,14 @@ function handleIncomingStreamQuote(session, streamQuote) {
       currentQ = {
         ...existing,
         lastPrice: streamQuote.lastPrice,
-        open: streamQuote.open || existing.open,
+        open: streamQuote.open || (!existing.isSimulation ? existing.open : streamQuote.lastPrice),
         // Use stream high/low with LTP fallback — NEVER fall back to simulation quote high/low
         // because simulation values are synthetic and would cause phantom breakout alerts
         high: streamQuote.high > 0 ? streamQuote.high : (existing.high > 0 && !existing.isSimulation ? existing.high : streamQuote.lastPrice),
         low: streamQuote.low > 0 ? streamQuote.low : (existing.low > 0 && !existing.isSimulation ? existing.low : streamQuote.lastPrice),
-        close: streamQuote.close || existing.close,
+        close: streamQuote.close || (!existing.isSimulation ? existing.close : 0),
         pctChange: streamQuote.pctChange,
+        diff: streamQuote.diff,
         bestBidPrice: streamQuote.bestBidPrice || existing.bestBidPrice,
         bestBidQty: streamQuote.bestBidQty || existing.bestBidQty,
         bestAskPrice: streamQuote.bestAskPrice || existing.bestAskPrice,
@@ -930,6 +981,7 @@ function handleIncomingStreamQuote(session, streamQuote) {
         isReal52W: Boolean(new52High > 0),
         updatedAt: streamQuote.updatedAt,
         exchangeTime: streamQuote.exchangeTime || null,
+        lastMqttTickAt: Date.now(),
         isSimulation: false
       };
       session.quotes[qIdx] = currentQ;
@@ -937,7 +989,7 @@ function handleIncomingStreamQuote(session, streamQuote) {
     }
   }
 
-  // 3. Update scanner lists in-place so scanner tables stay updated in real-time with zero duplicates
+  // 3. Update scanner lists in-place ONLY if scanner data exists
   const cleanSym = String(streamQuote.symbol || '').replace(/-(EQ|BE|SM|ST|BZ|E1|E2)$/i, '').toUpperCase().trim();
   if (session.marketAnalysis) {
     updateScannerItemInPlace(session.marketAnalysis.highs, streamQuote, cleanSym);
@@ -956,62 +1008,77 @@ function handleIncomingStreamQuote(session, streamQuote) {
     newEvents = updateActionWatch(session, [currentQ]);
   }
 
-  // 6. Direct Institutional Delta Broadcast (< 80 bytes, 0ms micro-latency)
-  if (session.wsClients && session.wsClients.size > 0) {
+  // 6. Real-time push: Breakout alerts fire in 0ms with priority:true! Routine quote ticks coalesce every 50ms
+  //    so browser WebSocket never builds a FIFO queue or freezes DOM.
+  if (quoteUpdated && session.wsClients && session.wsClients.size > 0) {
     const deltaPayload = {
       type: 'delta',
       id: String(streamQuote.instrumentId),
       ex: streamQuote.exchange,
-      lp: streamQuote.lastPrice,
-      pct: streamQuote.pctChange,
-      diff: streamQuote.diff,
-      h: streamQuote.high,
-      l: streamQuote.low,
-      o: streamQuote.open,
-      c: streamQuote.close,
-      bp: streamQuote.bestBidPrice,
-      bq: streamQuote.bestBidQty,
-      ap: streamQuote.bestAskPrice,
-      aq: streamQuote.bestAskQty,
-      v: streamQuote.tradedVolume,
-      w52h: currentQ ? currentQ.week52High : (streamQuote.week52High || 0),
-      w52l: currentQ ? currentQ.week52Low : (streamQuote.week52Low || 0),
+      lp: currentQ.lastPrice,
+      pct: currentQ.pctChange,
+      diff: currentQ.diff,
+      h: currentQ.high,
+      l: currentQ.low,
+      o: currentQ.open,
+      c: currentQ.close,
+      bp: currentQ.bestBidPrice,
+      bq: currentQ.bestBidQty,
+      ap: currentQ.bestAskPrice,
+      aq: currentQ.bestAskQty,
+      v: currentQ.tradedVolume,
+      w52h: currentQ.week52High || 0,
+      w52l: currentQ.week52Low || 0,
       time: streamQuote.updatedAt,
-      newEvents: newEvents.length > 0 ? newEvents : undefined
+      serverEmitMs: Date.now(),
     };
-    broadcastToSession(session, deltaPayload);
-  }
 
-  // Also schedule state sync
-  scheduleStreamBroadcast(session, newEvents);
+    if (newEvents.length > 0) {
+      deltaPayload.newEvents = newEvents;
+      broadcastToSession(session, deltaPayload, { priority: true });
+    } else {
+      queueDeltaBroadcast(session, deltaPayload);
+    }
+  }
 }
 
-let streamBroadcastTimer = null;
-let pendingStreamEvents = [];
+const pendingQuoteDeltas = new Map();
+let deltaFlushTimer = null;
+let analysisBroadcastTimer = null;
 
-function scheduleStreamBroadcast(session, newEvents = []) {
-  if (Array.isArray(newEvents) && newEvents.length > 0) {
-    pendingStreamEvents.push(...newEvents);
-  }
-  if (streamBroadcastTimer) return;
-  streamBroadcastTimer = setTimeout(() => {
-    streamBroadcastTimer = null;
-    if (!session.wsClients || session.wsClients.size === 0) return;
-    const eventsToSend = pendingStreamEvents;
-    pendingStreamEvents = [];
-
+function queueDeltaBroadcast(session, deltaPayload) {
+  if (!session?.wsClients || session.wsClients.size === 0 || !deltaPayload) return;
+  const k = `${deltaPayload.ex || 'NSEEQ'}:${deltaPayload.id}`;
+  pendingQuoteDeltas.set(k, deltaPayload);
+  if (deltaFlushTimer) return;
+  deltaFlushTimer = setTimeout(() => {
+    deltaFlushTimer = null;
+    if (!session.wsClients || session.wsClients.size === 0 || pendingQuoteDeltas.size === 0) {
+      pendingQuoteDeltas.clear();
+      return;
+    }
+    const items = Array.from(pendingQuoteDeltas.values());
+    pendingQuoteDeltas.clear();
     broadcastToSession(session, {
-      type: 'tick',
-      quotes: session.quotes,
-      actionWatch: session.actionWatch,
+      type: 'delta_batch',
+      items,
+      serverEmitMs: Date.now(),
+    }, { priority: false });
+  }, 50); // Coalesce normal quote ticks to 20 FPS max without delaying breakouts
+}
+
+function scheduleAnalysisBroadcast(session) {
+  if (!session?.wsClients || session.wsClients.size === 0) return;
+  if (analysisBroadcastTimer) return;
+  analysisBroadcastTimer = setTimeout(() => {
+    analysisBroadcastTimer = null;
+    if (!session.wsClients || session.wsClients.size === 0) return;
+    broadcastToSession(session, {
+      type: 'analysis_update',
       marketAnalysis: session.marketAnalysis,
-      indicesData: session.indicesData,
-      newEvents: eventsToSend,
-      session: publicSession(session),
-      watchlist: publicWatchlist(session),
       timestamp: new Date().toISOString(),
-    });
-  }, 1000); // 1-second full-state synchronization heartbeat
+    }, { priority: false });
+  }, 1000);
 }
 
 function updateScannerItemInPlace(list, streamQuote, cleanSym) {
@@ -1086,7 +1153,8 @@ function handle52WEvent(session, instrumentId, price, isHigh) {
 
   // 3. Update session.quotes if present
   if (Array.isArray(session.quotes)) {
-    const q = session.quotes.find(item => String(item.instrumentId) === instIdStr);
+    const q = session.quotes.find(item => String(item.instrumentId) === instIdStr && String(item.exchange || 'NSEEQ').toUpperCase().startsWith('NSE')) ||
+              session.quotes.find(item => String(item.instrumentId) === instIdStr);
     if (q) {
       if (isHigh) {
         q.week52High = price;
@@ -1161,7 +1229,7 @@ function handle52WEvent(session, instrumentId, price, isHigh) {
     }
   }
 
-  // 6. Instantly broadcast live 52W event tick to connected browser WebSocket clients
+  // 6. Instantly broadcast live 52W event tick to connected browser WebSocket clients + schedule analysis tab sync
   if (session.wsClients && session.wsClients.size > 0) {
     broadcastToSession(session, {
       type: 'delta',
@@ -1173,8 +1241,10 @@ function handle52WEvent(session, instrumentId, price, isHigh) {
       w52h: isHigh ? price : w52High,
       w52l: !isHigh ? price : w52Low,
       is52WEvent: true,
-      time: new Date().toISOString()
-    });
+      time: new Date().toISOString(),
+      serverEmitMs: Date.now()
+    }, { priority: true });
+    scheduleAnalysisBroadcast(session);
   }
 }
 
@@ -1189,7 +1259,21 @@ function clearSession(session, message) {
   session.lastError = message || null;
   session.actionWatch = [];
   session.intradayRanges.clear();
+  pendingQuoteDeltas.clear();
+  session.quotes = session.watchlist.map((inst, idx) => makeSimulationQuote(inst, idx));
+  rebuildQuoteIndex(session);
   ensureIIFLStream(session);
+  saveGlobalState();
+  if (session.wsClients?.size > 0) {
+    broadcastToSession(session, {
+      type: 'watchlist',
+      quotes: session.quotes,
+      watchlist: publicWatchlist(session),
+      actionWatch: session.actionWatch,
+      session: publicSession(session),
+      serverTimeMs: Date.now(),
+    }, { priority: true });
+  }
 }
 
 function extractToken(payload) {
@@ -1221,11 +1305,15 @@ async function exchangeAuthorizationCode(code, clientId, session) {
   session.mode = 'LIVE';
   session.lastError = null;
 
-  // Fresh live session on login: clear old notifications and prior ranges
+  // Fresh live session on login: clear old notifications, prior ranges, and simulation quotes
   // Initial live quote ticks anchor the day's baseline, and notifications only fire when new ticks make a new Day High/Low!
   session.actionWatch = [];
   session.actionWatchDate = indiaTradingDate();
   session.intradayRanges.clear();
+  pendingQuoteDeltas.clear();
+  session.quotes = session.watchlist.map((inst, idx) => makeEmptyLiveQuote(inst, idx));
+  rebuildQuoteIndex(session);
+  saveGlobalState();
 
   // Launch real-time binary stream
   ensureIIFLStream(session);
@@ -1234,120 +1322,389 @@ async function exchangeAuthorizationCode(code, clientId, session) {
 let rateLimitBackoffMs = 0;
 let scannerCursor = 0;
 const inFlightQuotesMap = new Map();
+const suffixStripRegex = /-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i;
 
-async function refreshLiveQuotes(session) {
+function mapRestResultsByKey(results) {
+  const resultsByKey = new Map();
+  for (const quote of results) {
+    if (!quote) continue;
+    const rawEx = String(quote.exchange ?? quote.ExchangeSegment ?? '').toUpperCase().trim();
+    const candidates = [
+      quote.instrumentId,
+      quote.InstrumentId,
+      quote.InstrumentID,
+      quote.token,
+      quote.Token,
+      quote.ScripCode,
+      quote.scripCode,
+      quote.Scripcode,
+      quote.ExchangeInstrumentID,
+      quote.exchangeInstrumentID,
+      quote.ExchangeInstrumentId,
+      quote.exchangeInstrumentId,
+    ];
+    for (const c of candidates) {
+      if (c !== undefined && c !== null && String(c).trim() !== '') {
+        const idStr = String(c).trim();
+        if (rawEx) resultsByKey.set(`${rawEx}:${idStr}`, quote);
+        if (!resultsByKey.has(idStr)) resultsByKey.set(idStr, quote);
+      }
+    }
+    const sym = quote.symbol ?? quote.Symbol ?? quote.TradingSymbol ?? quote.tradingSymbol ?? quote.DisplayName;
+    if (sym) {
+      const upperSym = String(sym).trim().toUpperCase();
+      resultsByKey.set(upperSym, quote);
+      resultsByKey.set(upperSym.replace(suffixStripRegex, '').trim(), quote);
+    }
+  }
+  return resultsByKey;
+}
+
+function lookupRestQuote(resultsByKey, instrument) {
+  if (!resultsByKey || !instrument) return null;
+  const ex = exchangeCode(instrument.exchange, instrument.segment);
+  const idStr = String(instrument.instrumentId || '').trim();
+  return resultsByKey.get(`${ex}:${idStr}`) || resultsByKey.get(idStr) || null;
+}
+
+function quoteToDelta(quote, newEvents = []) {
+  const payload = {
+    type: 'delta',
+    id: String(quote.instrumentId),
+    ex: quote.exchange || 'NSEEQ',
+    lp: quote.lastPrice,
+    pct: quote.pctChange,
+    diff: quote.diff,
+    h: quote.high,
+    l: quote.low,
+    o: quote.open,
+    c: quote.close,
+    bp: quote.bestBidPrice,
+    bq: quote.bestBidQty,
+    ap: quote.bestAskPrice,
+    aq: quote.bestAskQty,
+    v: quote.tradedVolume,
+    w52h: quote.week52High || 0,
+    w52l: quote.week52Low || 0,
+    time: quote.updatedAt || new Date().toISOString(),
+    serverEmitMs: Date.now(),
+  };
+  if (Array.isArray(newEvents) && newEvents.length > 0) {
+    payload.newEvents = newEvents;
+  }
+  return payload;
+}
+
+async function postMarketQuotesChunks(accessToken, chunks, timeoutMs = 4000) {
+  const results = [];
+  let authFailed = false;
+  let rateLimited = false;
+  let lastErrorMsg = '';
+
+  const headers = {
+    ...IIFL_HEADERS,
+    'Content-Type': 'application/json',
+    'Authorization': `Bearer ${accessToken}`,
+  };
+
+  // Pace in groups of 5 concurrent requests so bursts never breach IIFL 10 RPS rate limit
+  const BATCH_CONCURRENCY = 5;
+  for (let i = 0; i < chunks.length; i += BATCH_CONCURRENCY) {
+    const batch = chunks.slice(i, i + BATCH_CONCURRENCY);
+    const settled = await Promise.allSettled(
+      batch.map(chunk => axios.post(`${CONFIG.apiBaseUrl}/marketdata/marketquotes`, chunk, { headers, timeout: timeoutMs }))
+    );
+
+    for (const outcome of settled) {
+      if (outcome.status === 'fulfilled') {
+        const res = outcome.value;
+        if (res && Array.isArray(res.data?.result)) {
+          results.push(...res.data.result);
+        }
+      } else {
+        const err = outcome.reason;
+        if (err.response?.status === 401 || err.response?.status === 403) {
+          authFailed = true;
+          lastErrorMsg = err.response?.data?.message || 'IIFL session expired';
+        } else if (err.response?.status === 429 || err.response?.data?.message?.toLowerCase().includes('rate limit')) {
+          rateLimited = true;
+        } else {
+          lastErrorMsg = err.response?.data?.message || err.message;
+        }
+      }
+    }
+
+    if (authFailed) break;
+    if (i + BATCH_CONCURRENCY < chunks.length) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+  }
+
+  return { results, authFailed, rateLimited, lastErrorMsg };
+}
+
+async function refreshStaleWatchlistViaRest(session) {
+  if (!session || !session.accessToken || session.mode !== 'LIVE') return [];
+  if (!isMarketOpen()) return [];
+  if (session.inFlightSafetySweep) return [];
+
+  const now = Date.now();
+  const STALE_THRESHOLD_MS = 3000;
+  const staleInstruments = [];
+
+  for (let i = 0; i < (session.watchlist || []).length; i++) {
+    const inst = session.watchlist[i];
+    const idStr = String(inst?.instrumentId || '').trim();
+    if (!/^\d+$/.test(idStr)) continue;
+    const q = session.quotes?.[i];
+    const mqttAgeMs = q?.lastMqttTickAt ? (now - q.lastMqttTickAt) : Infinity;
+    if (mqttAgeMs >= STALE_THRESHOLD_MS) {
+      staleInstruments.push({ inst, idx: i });
+    }
+  }
+
+  if (staleInstruments.length === 0) return [];
+
+  // Rotate slice of up to 50 quiet scrips per sweep tick (~0.5-0.66 RPS -> < 7% of IIFL 10 RPS limit)
+  const SLICE_SIZE = 50;
+  const cursor = (session.safetySweepCursor || 0) % staleInstruments.length;
+  const slice = [];
+  for (let i = 0; i < Math.min(SLICE_SIZE, staleInstruments.length); i++) {
+    slice.push(staleInstruments[(cursor + i) % staleInstruments.length]);
+  }
+  session.safetySweepCursor = (cursor + slice.length) % staleInstruments.length;
+
+  session.inFlightSafetySweep = true;
+  const reqStartedAt = Date.now();
+  try {
+    const chunk = slice.map(({ inst }) => ({
+      exchange: inst.exchange || 'NSEEQ',
+      instrumentId: String(inst.instrumentId).trim(),
+    }));
+    const { results, authFailed, rateLimited } = await postMarketQuotesChunks(session.accessToken, [chunk], 3500);
+
+    if (authFailed) {
+      clearSession(session, 'IIFL session expired. Sign in again to continue live data.');
+      return [];
+    }
+    if (rateLimited) {
+      rateLimitBackoffMs = Math.min((rateLimitBackoffMs || 500) * 2, 5000);
+      return [];
+    }
+    if (results.length === 0) return [];
+
+    const resultsByKey = mapRestResultsByKey(results);
+    const touchedQuotes = [];
+
+    for (const { inst, idx } of slice) {
+      const raw = lookupRestQuote(resultsByKey, inst);
+      if (!raw) continue;
+
+      const existing = session.quotes?.[idx];
+      // Do not overwrite if MQTT delivered a fresher live tick while this HTTP call was in flight
+      if (existing && !existing.isSimulation && existing.lastMqttTickAt && existing.lastMqttTickAt >= reqStartedAt) {
+        continue;
+      }
+
+      const fallback = (existing && !existing.isSimulation) ? existing : makeEmptyLiveQuote(inst, idx);
+      const parsed = quoteFromPayload(raw, fallback, idx);
+      if (!parsed.lastPrice || parsed.lastPrice <= 0) continue;
+
+      const mergedHigh = existing && !existing.isSimulation && existing.high > 0
+        ? Math.max(existing.high, parsed.high || 0, parsed.lastPrice)
+        : (parsed.high || parsed.lastPrice);
+      const mergedLowCandidates = [
+        existing && !existing.isSimulation && existing.low > 0 ? existing.low : 0,
+        parsed.low > 0 ? parsed.low : 0,
+        parsed.lastPrice,
+      ].filter(v => v > 0);
+      const mergedLow = mergedLowCandidates.length > 0 ? Math.min(...mergedLowCandidates) : parsed.lastPrice;
+
+      const nextQ = {
+        ...fallback,
+        ...parsed,
+        high: mergedHigh,
+        low: mergedLow,
+        lastMqttTickAt: existing?.lastMqttTickAt || 0,
+        lastRestTickAt: Date.now(),
+        isSimulation: false,
+      };
+      if (Array.isArray(session.quotes) && session.quotes[idx]) {
+        session.quotes[idx] = nextQ;
+      }
+      touchedQuotes.push(nextQ);
+    }
+
+    if (touchedQuotes.length === 0) return [];
+
+    const events = updateActionWatch(session, touchedQuotes);
+    const eventsByKey = new Map();
+    for (const ev of events) {
+      const ek = instrumentKey(ev);
+      if (!eventsByKey.has(ek)) eventsByKey.set(ek, []);
+      eventsByKey.get(ek).push(ev);
+      console.warn(`[ACTION WATCH] 🛡️ Safety-net caught quiet scrip breakout: ${ev.symbol} ${ev.status} @ ₹${ev.lastPrice}`);
+    }
+
+    for (const q of touchedQuotes) {
+      const qEvents = eventsByKey.get(instrumentKey(q)) || [];
+      if (qEvents.length > 0) {
+        broadcastToSession(session, quoteToDelta(q, qEvents), { priority: true });
+      } else {
+        queueDeltaBroadcast(session, quoteToDelta(q));
+      }
+    }
+
+    return events;
+  } catch (_) {
+    return [];
+  } finally {
+    session.inFlightSafetySweep = false;
+  }
+}
+
+async function fetchSingleWatchlistQuote(session, instrument) {
+  if (!session || !session.accessToken || session.mode !== 'LIVE' || !instrument) return;
+  try {
+    const chunk = [{
+      exchange: instrument.exchange || 'NSEEQ',
+      instrumentId: String(instrument.instrumentId).trim(),
+    }];
+    const { results, authFailed } = await postMarketQuotesChunks(session.accessToken, [chunk], 4000);
+    if (authFailed) {
+      clearSession(session, 'IIFL session expired. Sign in again to continue live data.');
+      return;
+    }
+    if (!results || results.length === 0) return;
+
+    const resultsByKey = mapRestResultsByKey(results);
+    const raw = lookupRestQuote(resultsByKey, instrument);
+    if (!raw) return;
+
+    const idx = findQuoteIndex(session, instrument.exchange, instrument.instrumentId);
+    if (idx < 0) return;
+
+    const existing = session.quotes[idx];
+    const fallback = (existing && !existing.isSimulation) ? existing : makeEmptyLiveQuote(instrument, idx);
+    const nextQ = {
+      ...fallback,
+      ...quoteFromPayload(raw, fallback, idx),
+      lastMqttTickAt: existing?.lastMqttTickAt || 0,
+      lastRestTickAt: Date.now(),
+      isSimulation: false,
+    };
+    session.quotes[idx] = nextQ;
+    const events = nextQ.lastPrice > 0 ? updateActionWatch(session, [nextQ]) : [];
+    if (session.wsClients?.size > 0) {
+      broadcastToSession(session, quoteToDelta(nextQ, events), { priority: true });
+    }
+  } catch (_) {}
+}
+
+async function refreshLiveQuotes(session, options = {}) {
   if (!session.accessToken) return { success: false, events: [] };
-  
-  // Zero-HTTP-Polling: When IIFL WebSocket/MQTT Stream is connected, bypass HTTP REST requests completely!
-  if (iiflStream && iiflStream.isConnected) {
-    return { success: true, events: [] };
+  const { forceRest = false, watchlistOnly = false } = options;
+
+  // Primary path when IIFL Binary MQTT Stream is active: REST poll is bypassed here;
+  // quiet scrips are handled smoothly by refreshStaleWatchlistViaRest at ~0.5 RPS.
+  if (!forceRest && iiflStream && iiflStream.isConnected) {
+    return { success: true, events: [], mode: 'stream' };
   }
 
   const sessionId = session.id || 'default';
   const now = Date.now();
   const lastTime = inFlightQuotesMap.get(sessionId) || 0;
-  if (now - lastTime < 500) {
+  if (!forceRest && now - lastTime < 500) {
     return { success: true, events: [] };
   }
   inFlightQuotesMap.set(sessionId, now);
 
-  // Build single consolidated request payload: Watchlist + 52W High + 52W Low + Gainers + Losers + Indices
+  // Build consolidated request payload: Watchlist + Indices (+ optional scanner lists)
   const requestInstruments = new Map();
   session.watchlist.forEach((inst) => requestInstruments.set(instrumentKey(inst), { exchange: inst.exchange, instrumentId: inst.instrumentId, symbol: inst.symbol, isWatchlist: true }));
-  
-  // Add 52W High, 52W Low, Gainers, and Losers scrips from Moneycontrol & official NSE to batch request
-  const realNseData = nseScraper.getNSEMarketWideData();
-  const highsMcList = realNseData.highs_mc || [];
-  const highsNseList = realNseData.highs || [];
-  const lowsMcList = realNseData.lows_mc || [];
-  const lowsNseList = realNseData.lows || [];
-  const rawGainersList = realNseData.gainers || [];
-  const rawLosersList = realNseData.losers || [];
 
-  // Deduplicate and merge 52W High scrips
   const suffixRegex = /-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i;
-  const mergedHighsMap = new Map();
-  highsMcList.forEach((item) => {
-    const symKey = String(item.nseSymbol || item.symbol || '').replace(suffixRegex, '').toUpperCase().trim();
-    if (symKey && !mergedHighsMap.has(symKey)) mergedHighsMap.set(symKey, { ...item, symbol: item.symbol || `${symKey}-EQ` });
-  });
-  highsNseList.forEach((item) => {
-    const symKey = String(item.nseSymbol || item.symbol || '').replace(suffixRegex, '').toUpperCase().trim();
-    if (symKey && !mergedHighsMap.has(symKey)) mergedHighsMap.set(symKey, { ...item, symbol: item.symbol || `${symKey}-EQ` });
-  });
-  const mergedHighsList = Array.from(mergedHighsMap.values());
+  let mergedHighsList = [];
+  let mergedLowsList = [];
+  let cleanGainersList = [];
+  let cleanLosersList = [];
+  const realNseData = nseScraper.getNSEMarketWideData();
 
-  // Deduplicate and merge 52W Low scrips
-  const mergedLowsMap = new Map();
-  lowsMcList.forEach((item) => {
-    const symKey = String(item.nseSymbol || item.symbol || '').replace(suffixRegex, '').toUpperCase().trim();
-    if (symKey && !mergedLowsMap.has(symKey)) mergedLowsMap.set(symKey, { ...item, symbol: item.symbol || `${symKey}-EQ` });
-  });
-  lowsNseList.forEach((item) => {
-    const symKey = String(item.nseSymbol || item.symbol || '').replace(suffixRegex, '').toUpperCase().trim();
-    if (symKey && !mergedLowsMap.has(symKey)) mergedLowsMap.set(symKey, { ...item, symbol: item.symbol || `${symKey}-EQ` });
-  });
-  const mergedLowsList = Array.from(mergedLowsMap.values());
+  if (!watchlistOnly) {
+    const highsMcList = realNseData.highs_mc || [];
+    const highsNseList = realNseData.highs || [];
+    const lowsMcList = realNseData.lows_mc || [];
+    const lowsNseList = realNseData.lows || [];
+    const rawGainersList = realNseData.gainers || [];
+    const rawLosersList = realNseData.losers || [];
 
-  // Clean Gainers and Losers symbols
-  const cleanGainersList = rawGainersList.map(item => {
-    const nseSym = item.nseSymbol || nseMaster.resolveNSESymbol(item.companyName || item.symbol) || String(item.symbol || '').replace(suffixRegex, '');
-    return { ...item, nseSymbol: nseSym, symbol: item.symbol || `${nseSym}-EQ` };
-  });
+    const mergedHighsMap = new Map();
+    highsMcList.forEach((item) => {
+      const symKey = String(item.nseSymbol || item.symbol || '').replace(suffixRegex, '').toUpperCase().trim();
+      if (symKey && !mergedHighsMap.has(symKey)) mergedHighsMap.set(symKey, { ...item, symbol: item.symbol || `${symKey}-EQ` });
+    });
+    highsNseList.forEach((item) => {
+      const symKey = String(item.nseSymbol || item.symbol || '').replace(suffixRegex, '').toUpperCase().trim();
+      if (symKey && !mergedHighsMap.has(symKey)) mergedHighsMap.set(symKey, { ...item, symbol: item.symbol || `${symKey}-EQ` });
+    });
+    mergedHighsList = Array.from(mergedHighsMap.values());
 
-  const cleanLosersList = rawLosersList.map(item => {
-    const nseSym = item.nseSymbol || nseMaster.resolveNSESymbol(item.companyName || item.symbol) || String(item.symbol || '').replace(suffixRegex, '');
-    return { ...item, nseSymbol: nseSym, symbol: item.symbol || `${nseSym}-EQ` };
-  });
+    const mergedLowsMap = new Map();
+    lowsMcList.forEach((item) => {
+      const symKey = String(item.nseSymbol || item.symbol || '').replace(suffixRegex, '').toUpperCase().trim();
+      if (symKey && !mergedLowsMap.has(symKey)) mergedLowsMap.set(symKey, { ...item, symbol: item.symbol || `${symKey}-EQ` });
+    });
+    lowsNseList.forEach((item) => {
+      const symKey = String(item.nseSymbol || item.symbol || '').replace(suffixRegex, '').toUpperCase().trim();
+      if (symKey && !mergedLowsMap.has(symKey)) mergedLowsMap.set(symKey, { ...item, symbol: item.symbol || `${symKey}-EQ` });
+    });
+    mergedLowsList = Array.from(mergedLowsMap.values());
 
-  // Major Index Tokens for single consolidated payload
+    cleanGainersList = rawGainersList.map(item => {
+      const nseSym = item.nseSymbol || nseMaster.resolveNSESymbol(item.companyName || item.symbol) || String(item.symbol || '').replace(suffixRegex, '');
+      return { ...item, nseSymbol: nseSym, symbol: item.symbol || `${nseSym}-EQ` };
+    });
+
+    cleanLosersList = rawLosersList.map(item => {
+      const nseSym = item.nseSymbol || nseMaster.resolveNSESymbol(item.companyName || item.symbol) || String(item.symbol || '').replace(suffixRegex, '');
+      return { ...item, nseSymbol: nseSym, symbol: item.symbol || `${nseSym}-EQ` };
+    });
+  }
+
+  // Major Index Tokens
   const iiflIndexInstruments = [
     { exchange: 'NSEEQ', instrumentId: '999920000', name: 'nifty', altIds: ['26000', 'NIFTY 50', 'NIFTY'] },
     { exchange: 'NSEEQ', instrumentId: '999920005', name: 'banknifty', altIds: ['26009', 'NIFTY BANK', 'BANKNIFTY'] },
-    { 
-      exchange: TERMINAL_INDEX_MAP['sensex']?.iiflPayload?.exchange || 'BSEEQ', 
+    {
+      exchange: TERMINAL_INDEX_MAP['sensex']?.iiflPayload?.exchange || 'BSEEQ',
       instrumentId: String(TERMINAL_INDEX_MAP['sensex']?.iiflPayload?.exchangeInstrumentID || '999901'),
       name: 'sensex',
       altIds: ['999901', '10001', 'SENSEX', 'BSE SENSEX']
     }
   ];
 
-  // Include indices in every tick
   iiflIndexInstruments.forEach((inst) => {
     requestInstruments.set(instrumentKey(inst), { exchange: inst.exchange, instrumentId: inst.instrumentId, symbol: inst.name, isWatchlist: false });
   });
 
-  // DEFAULT HIGH-THROUGHPUT ENGINE:
-  // Parallel fetch of ALL instruments (Watchlist + 52W High + 52W Low + Gainers + Losers + Indices) via Promise.allSettled.
-  // Fallback: If rateLimitBackoffMs is triggered by IIFL, dynamically fall back to rotating slices until rate limit clears.
-  const allScannerItems = [...mergedHighsList, ...mergedLowsList, ...cleanGainersList, ...cleanLosersList];
-  
-  if (rateLimitBackoffMs > 0 && allScannerItems.length > 0) {
-    // Graceful Fallback Mode: Throttle to 50 scanner items per tick during rate-limit cooldown
-    const SCANNER_SLICE_SIZE = 50;
-    const slice = allScannerItems.slice(scannerCursor, scannerCursor + SCANNER_SLICE_SIZE);
-    scannerCursor = (scannerCursor + SCANNER_SLICE_SIZE) >= allScannerItems.length ? 0 : scannerCursor + SCANNER_SLICE_SIZE;
-    
-    slice.forEach((item) => {
-      const inst = findInstrumentBySymbol(item.nseSymbol || item.symbol) || (item.instrumentId && /^\d+$/.test(String(item.instrumentId)) ? item : null);
-      if (inst && inst.instrumentId && /^\d+$/.test(String(inst.instrumentId).trim())) {
-        const k = instrumentKey(inst);
-        if (!requestInstruments.has(k)) {
-          requestInstruments.set(k, { exchange: inst.exchange || 'NSEEQ', instrumentId: String(inst.instrumentId).trim(), symbol: inst.symbol, isWatchlist: false });
+  if (!watchlistOnly) {
+    const allScannerItems = [...mergedHighsList, ...mergedLowsList, ...cleanGainersList, ...cleanLosersList];
+    if (allScannerItems.length > 0) {
+      // Always rotate a slice of 50 scanner items so REST polling stays well within 10 RPS
+      const SCANNER_SLICE_SIZE = 50;
+      const slice = allScannerItems.slice(scannerCursor, scannerCursor + SCANNER_SLICE_SIZE);
+      scannerCursor = (scannerCursor + SCANNER_SLICE_SIZE) >= allScannerItems.length ? 0 : scannerCursor + SCANNER_SLICE_SIZE;
+
+      slice.forEach((item) => {
+        const inst = findInstrumentBySymbol(item.nseSymbol || item.symbol) || (item.instrumentId && /^\d+$/.test(String(item.instrumentId)) ? item : null);
+        if (inst && inst.instrumentId && /^\d+$/.test(String(inst.instrumentId).trim())) {
+          const k = instrumentKey(inst);
+          if (!requestInstruments.has(k)) {
+            requestInstruments.set(k, { exchange: inst.exchange || 'NSEEQ', instrumentId: String(inst.instrumentId).trim(), symbol: inst.symbol, isWatchlist: false });
+          }
         }
-      }
-    });
-  } else {
-    // Default Mode: Full parallel multi-chunk streaming across all instruments
-    allScannerItems.forEach((item) => {
-      const inst = findInstrumentBySymbol(item.nseSymbol || item.symbol) || (item.instrumentId && /^\d+$/.test(String(item.instrumentId)) ? item : null);
-      if (inst && inst.instrumentId && /^\d+$/.test(String(inst.instrumentId).trim())) {
-        const k = instrumentKey(inst);
-        if (!requestInstruments.has(k)) {
-          requestInstruments.set(k, { exchange: inst.exchange || 'NSEEQ', instrumentId: String(inst.instrumentId).trim(), symbol: inst.symbol, isWatchlist: false });
-        }
-      }
-    });
+      });
+    }
   }
 
   const payload = Array.from(requestInstruments.values())
@@ -1367,84 +1724,28 @@ async function refreshLiveQuotes(session) {
   }
 
   try {
-    let authFailed = false;
-    let authErrorMsg = '';
-
-    // Parallel execution across all chunks using Promise.allSettled
-    const settledResults = await Promise.allSettled(
-      chunks.map(chunk =>
-        axios.post(`${CONFIG.apiBaseUrl}/marketdata/marketquotes`, chunk, {
-          headers: { 
-            ...IIFL_HEADERS,
-            'Content-Type': 'application/json', 
-            'Authorization': `Bearer ${session.accessToken}` 
-          },
-          timeout: 4000,
-        })
-      )
-    );
-
-    const results = [];
-    for (const outcome of settledResults) {
-      if (outcome.status === 'fulfilled') {
-        const res = outcome.value;
-        if (res && Array.isArray(res.data?.result)) {
-          results.push(...res.data.result);
-        }
-      } else {
-        const err = outcome.reason;
-        if (err.response?.status === 401 || err.response?.status === 403) {
-          authFailed = true;
-          authErrorMsg = err.response?.data?.message || 'IIFL session expired';
-        } else if (err.response?.status === 429 || err.response?.data?.message?.toLowerCase().includes('rate limit')) {
-          rateLimitBackoffMs = Math.min((rateLimitBackoffMs || 500) * 2, 5000);
-          console.warn(`[IIFL RATE LIMIT] ⚠️ HTTP 429 Rate limit reached on chunk. Backing off ${rateLimitBackoffMs}ms to protect server IP.`);
-          session.lastError = `IIFL Rate limit active (${rateLimitBackoffMs}ms backoff)`;
-        } else {
-          console.warn(`[IIFL QUOTE CHUNK ERROR]:`, err.response?.data?.message || err.message);
-        }
-      }
-    }
+    const { results, authFailed, rateLimited, lastErrorMsg } = await postMarketQuotesChunks(session.accessToken, chunks, 4000);
 
     if (authFailed) {
       console.warn('[IIFL AUTH EXPIRED] ⚠️ Token is no longer valid. Switching session to SIMULATION mode.');
       clearSession(session, 'IIFL session expired. Sign in again to continue live data.');
       advanceSimulation(session);
-      return { success: false, events: [] };
+      return { success: false, events: [], touchedQuotes: [] };
+    }
+
+    if (rateLimited) {
+      rateLimitBackoffMs = Math.min((rateLimitBackoffMs || 500) * 2, 5000);
+      console.warn(`[IIFL RATE LIMIT] ⚠️ HTTP 429 Rate limit reached on chunk. Backing off ${rateLimitBackoffMs}ms to protect server IP.`);
+      session.lastError = `IIFL Rate limit active (${rateLimitBackoffMs}ms backoff)`;
+    }
+
+    if (results.length === 0 && lastErrorMsg && !rateLimited) {
+      session.lastError = 'IIFL market data request failed: ' + lastErrorMsg;
     }
 
     const previous = new Map(session.quotes.map((quote) => [instrumentKey(quote), quote]));
-    
-    // Robust key mapping: map by ALL candidate ID fields, tokens, and symbols to ensure 100% lookup success
-    const resultsByKey = new Map();
-    for (const quote of results) {
-      if (!quote) continue;
-      const candidates = [
-        quote.instrumentId,
-        quote.InstrumentId,
-        quote.InstrumentID,
-        quote.token,
-        quote.Token,
-        quote.ScripCode,
-        quote.scripCode,
-        quote.Scripcode,
-        quote.ExchangeInstrumentID,
-        quote.exchangeInstrumentID,
-        quote.ExchangeInstrumentId,
-        quote.exchangeInstrumentId,
-      ];
-      for (const c of candidates) {
-        if (c !== undefined && c !== null && String(c).trim() !== '') {
-          resultsByKey.set(String(c).trim(), quote);
-        }
-      }
-      const sym = quote.symbol ?? quote.Symbol ?? quote.TradingSymbol ?? quote.tradingSymbol ?? quote.DisplayName;
-      if (sym) {
-        resultsByKey.set(String(sym).trim().toUpperCase(), quote);
-        resultsByKey.set(String(sym).replace(suffixRegex, '').trim().toUpperCase(), quote);
-      }
-    }
-    
+    const resultsByKey = mapRestResultsByKey(results);
+
     // Persistent scanner quotes cache so all scanner tables stay enriched between rotation ticks
     if (!session.scannerQuotesCache) session.scannerQuotesCache = new Map();
     for (const [id, quote] of resultsByKey) {
@@ -1464,7 +1765,7 @@ async function refreshLiveQuotes(session) {
       if (raw) {
         const ltp = extract(raw, ['ltp', 'lastPrice', 'lastTradedPrice', 'LastTradedPrice', 'LTP', 'LastPrice'], 0, false);
         let close = extract(raw, ['PClose', 'pClose', 'close', 'previousClose', 'pcClose', 'Close', 'PreviousClose', 'ClosePrice', 'PrevClose'], 0, false);
-        
+
         const pctKeys = ['pctChange', 'changePercent', 'PercentChange', 'ChangePercent', 'ChangePercentage', 'PcntChg', 'NetChangePercentage'];
         const chgKeys = ['change', 'Change', 'NetChange', 'PriceChange', 'NetChangePrice'];
         let rawPct = null, rawChg = null;
@@ -1502,88 +1803,104 @@ async function refreshLiveQuotes(session) {
         }
 
         if (ltp > 0) {
-          session.indicesData[inst.name] = { 
-            ltp: +Number(ltp).toFixed(2), 
-            close: close > 0 ? +Number(close).toFixed(2) : (session.indicesData[inst.name]?.close || 0), 
-            pct: +Number(finalPct).toFixed(2), 
-            change: +Number(finalChg).toFixed(2), 
-            updatedAt: Date.now() 
+          session.indicesData[inst.name] = {
+            ltp: +Number(ltp).toFixed(2),
+            close: close > 0 ? +Number(close).toFixed(2) : (session.indicesData[inst.name]?.close || 0),
+            pct: +Number(finalPct).toFixed(2),
+            change: +Number(finalChg).toFixed(2),
+            updatedAt: Date.now()
           };
         }
       }
     }
 
-    // Update active watchlist quotes (fallback to previous quote or valid simulation quote so NEVER 0/blank)
+    // Update active watchlist quotes safely — NEVER fall back to synthetic simulation highs/lows
+    const touchedQuotes = [];
     const nextQuotes = session.watchlist.map((instrument, index) => {
-      const fallback = previous.get(instrumentKey(instrument)) || makeSimulationQuote(instrument, index);
-      const raw = resultsByKey.get(String(instrument.instrumentId).trim());
-      return raw ? quoteFromPayload(raw, fallback, index) : fallback;
+      const prevQ = previous.get(instrumentKey(instrument));
+      const fallback = (prevQ && !prevQ.isSimulation) ? prevQ : makeEmptyLiveQuote(instrument, index);
+      const raw = lookupRestQuote(resultsByKey, instrument);
+      if (!raw) return fallback;
+      const nextQ = {
+        ...fallback,
+        ...quoteFromPayload(raw, fallback, index),
+        lastMqttTickAt: prevQ?.lastMqttTickAt || 0,
+        lastRestTickAt: Date.now(),
+        isSimulation: false,
+      };
+      touchedQuotes.push(nextQ);
+      return nextQ;
     });
-    
-    // Enrich merged scanner items with live IIFL quote data and volume
-    const enrichScannerList = (list) => {
-      const enriched = list.map((item) => {
-        const inst = findInstrumentBySymbol(item.nseSymbol || item.symbol);
-        if (inst) {
-          const raw = resultsByKey.get(String(inst.instrumentId).trim()) || session.scannerQuotesCache.get(String(inst.instrumentId).trim());
-          if (raw) {
-            const ltp = extract(raw, ['ltp', 'lastPrice', 'lastTradedPrice', 'LastTradedPrice', 'LTP'], item.lastPrice);
-            const close = extract(raw, ['PClose', 'pClose', 'close', 'previousClose', 'pcClose', 'Close'], item.prevClose);
-            const open = extract(raw, ['open', 'Open', 'OpenPrice'], item.open);
-            const high = extract(raw, ['high', 'High', 'HighPrice', 'DayHigh'], item.high);
-            const low = extract(raw, ['low', 'Low', 'LowPrice', 'DayLow'], item.low);
-            const vol = extract(raw, ['tradedVolume', 'totalQty', 'totalTradedQuantity', 'TotalQty', 'Volume', 'TTQ'], item.tradedVolume || item.volume || 0);
-            const pct = close > 0 ? ((ltp - close) / close) * 100 : item.pctChange;
-            
-            return {
-              ...item,
-              symbol: `${inst.symbol.replace(/-EQ$/i, '')}-EQ`,
-              companyName: item.companyName || inst.symbol.replace(/-EQ$/i, ''),
-              instrumentId: inst.instrumentId,
-              lastPrice: ltp,
-              prevClose: close,
-              open,
-              high,
-              low,
-              pctChange: pct,
-              tradedVolume: vol,
-              volume: vol,
-              updatedAt: Date.now()
-            };
+
+    if (!watchlistOnly) {
+      // Enrich merged scanner items with live IIFL quote data and volume
+      const enrichScannerList = (list) => {
+        const enriched = list.map((item) => {
+          const inst = findInstrumentBySymbol(item.nseSymbol || item.symbol);
+          if (inst) {
+            const raw = lookupRestQuote(resultsByKey, inst) || session.scannerQuotesCache.get(String(inst.instrumentId).trim());
+            if (raw) {
+              const ltp = extract(raw, ['ltp', 'lastPrice', 'lastTradedPrice', 'LastTradedPrice', 'LTP'], item.lastPrice);
+              const close = extract(raw, ['PClose', 'pClose', 'close', 'previousClose', 'pcClose', 'Close'], item.prevClose);
+              const open = extract(raw, ['open', 'Open', 'OpenPrice'], item.open);
+              const high = extract(raw, ['high', 'High', 'HighPrice', 'DayHigh'], item.high);
+              const low = extract(raw, ['low', 'Low', 'LowPrice', 'DayLow'], item.low);
+              const vol = extract(raw, ['tradedVolume', 'totalQty', 'totalTradedQuantity', 'TotalQty', 'Volume', 'TTQ'], item.tradedVolume || item.volume || 0);
+              const pct = close > 0 ? ((ltp - close) / close) * 100 : item.pctChange;
+
+              return {
+                ...item,
+                symbol: `${inst.symbol.replace(/-EQ$/i, '')}-EQ`,
+                companyName: item.companyName || inst.symbol.replace(/-EQ$/i, ''),
+                instrumentId: inst.instrumentId,
+                lastPrice: ltp,
+                prevClose: close,
+                open,
+                high,
+                low,
+                pctChange: pct,
+                tradedVolume: vol,
+                volume: vol,
+                updatedAt: Date.now()
+              };
+            }
           }
-        }
-        return {
-          ...item,
-          symbol: `${(item.nseSymbol || item.symbol || '').replace(/-EQ$/i, '')}-EQ`,
-          companyName: item.companyName || item.symbol
-        };
-      });
-      enriched.sort((a, b) => Number(b.tradedVolume || b.volume || 0) - Number(a.tradedVolume || a.volume || 0));
-      return enriched;
-    };
+          return {
+            ...item,
+            symbol: `${(item.nseSymbol || item.symbol || '').replace(/-EQ$/i, '')}-EQ`,
+            companyName: item.companyName || item.symbol
+          };
+        });
+        enriched.sort((a, b) => Number(b.tradedVolume || b.volume || 0) - Number(a.tradedVolume || a.volume || 0));
+        return enriched;
+      };
 
-    const enrichedHighs = enrichScannerList(mergedHighsList);
-    const enrichedLows = enrichScannerList(mergedLowsList);
-    const enrichedGainers = enrichScannerList(cleanGainersList);
-    const enrichedLosers = enrichScannerList(cleanLosersList);
+      const enrichedHighs = enrichScannerList(mergedHighsList);
+      const enrichedLows = enrichScannerList(mergedLowsList);
+      const enrichedGainers = enrichScannerList(cleanGainersList);
+      const enrichedLosers = enrichScannerList(cleanLosersList);
 
-    // Compute top market-wide analytics ALWAYS
-    session.marketAnalysis.highs = enrichedHighs;
-    session.marketAnalysis.lows = enrichedLows;
-    session.marketAnalysis.highs_mc = enrichedHighs;
-    session.marketAnalysis.lows_mc = enrichedLows;
-    session.marketAnalysis.gainers = enrichedGainers;
-    session.marketAnalysis.losers = enrichedLosers;
-    session.marketAnalysis.volume = realNseData.volume || [];
-    session.marketAnalysis.value = realNseData.value || [];
-
-    const events = results.length > 0 ? updateActionWatch(session, nextQuotes) : [];
-    session.quotes = nextQuotes;
-    if (rateLimitBackoffMs > 0) {
-      rateLimitBackoffMs = Math.max(0, rateLimitBackoffMs - 100); // Gently recover to normal speed
+      // Compute top market-wide analytics ALWAYS
+      session.marketAnalysis.highs = enrichedHighs;
+      session.marketAnalysis.lows = enrichedLows;
+      session.marketAnalysis.highs_mc = enrichedHighs;
+      session.marketAnalysis.lows_mc = enrichedLows;
+      session.marketAnalysis.gainers = enrichedGainers;
+      session.marketAnalysis.losers = enrichedLosers;
+      session.marketAnalysis.volume = realNseData.volume || [];
+      session.marketAnalysis.value = realNseData.value || [];
     }
-    session.lastError = null; // Clear error on successful response
-    return { success: true, events };
+
+    session.quotes = nextQuotes;
+    rebuildQuoteIndex(session);
+    const events = touchedQuotes.length > 0 ? updateActionWatch(session, touchedQuotes) : [];
+    if (!rateLimited && rateLimitBackoffMs > 0) {
+      rateLimitBackoffMs = Math.max(0, rateLimitBackoffMs - 100);
+    }
+    if (!rateLimited && results.length > 0) {
+      session.lastError = null;
+    }
+    return { success: true, events, touchedQuotes };
   } catch (error) {
     const isRateLimit = error.response?.status === 429 || error.response?.data?.message?.toLowerCase().includes('rate limit');
     if (isRateLimit) {
@@ -1596,7 +1913,7 @@ async function refreshLiveQuotes(session) {
     } else {
       session.lastError = 'IIFL market data request failed: ' + (error.response?.data?.message || error.message);
     }
-    return { success: false, events: [] };
+    return { success: false, events: [], touchedQuotes: [] };
   } finally {
     inFlightQuotesMap.delete(sessionId);
   }
@@ -1978,24 +2295,41 @@ function findInstrumentBySymbol(symbol, preferredExchange = null) {
 }
 
 // ---------------------------------------------------------------------------
-// WebSocket — real-time push to browser clients
+// WebSocket — real-time push to browser clients (with backpressure guard)
 // ---------------------------------------------------------------------------
-function broadcastToSession(session, payload) {
+function broadcastToSession(session, payload, options = {}) {
+  if (!session?.wsClients || session.wsClients.size === 0) return;
+  const { priority = false, maxBufferedBytes = 512 * 1024 } = options;
+
+  let hasRecipient = false;
+  for (const ws of session.wsClients) {
+    if (ws.readyState === 1 && (priority || ws.bufferedAmount <= maxBufferedBytes)) {
+      hasRecipient = true;
+      break;
+    }
+  }
+  if (!hasRecipient) return;
+
   const message = JSON.stringify(payload);
   for (const ws of session.wsClients) {
-    if (ws.readyState === 1) { // WebSocket.OPEN
-      try { ws.send(message); } catch (_) { /* client will be cleaned up on close */ }
-    }
+    if (ws.readyState !== 1) continue;
+    // Never enqueue routine price ticks / bulk analysis onto a slow/backlogged client;
+    // keep the pipe clear so breakout events arrive immediately.
+    if (!priority && ws.bufferedAmount > maxBufferedBytes) continue;
+    try { ws.send(message); } catch (_) { /* client will be cleaned up on close */ }
   }
 }
 
 // ---------------------------------------------------------------------------
-// Server-side auto-poll loop
-// Runs continuously and pushes quote updates + action watch events to all
-// connected WebSocket clients.
+// Server-side supervisory & safety-net loop
+// - When IIFL Binary MQTT Stream is active: NO redundant full-state tick flood!
+//   Runs a gentle (~0.66 RPS) REST safety sweep strictly for quiet/lagging
+//   watchlist scrips + stream silence watchdog.
+// - When MQTT is offline: polls IIFL REST fallback and pushes compact deltas.
 // ---------------------------------------------------------------------------
 let isPollingActive = false;
 let isTickRunning = false;
+let lastScraperAnalysisPushAt = 0;
 
 async function runStreamingTick() {
   if (!isPollingActive) return;
@@ -2003,40 +2337,85 @@ async function runStreamingTick() {
   isTickRunning = true;
 
   const startTime = Date.now();
+  let streamActiveForAny = false;
+  let simulationOnly = true;
+
   try {
     for (const [, session] of browserSessions) {
-      let newEvents = [];
-
       if (session.mode === 'LIVE') {
-        const result = await refreshLiveQuotes(session);
-        newEvents = result.events || [];
+        simulationOnly = false;
+        if (iiflStream && iiflStream.isConnected) {
+          streamActiveForAny = true;
+
+          // 1. Watchdog: if no MQTT ticks arrived for > 25s during live market hours, reconnect stream cleanly
+          if (isMarketOpen() && session.watchlist?.length > 0) {
+            const silentMs = iiflStream.lastQuoteAt ? (Date.now() - iiflStream.lastQuoteAt) : 0;
+            if (silentMs > 25000 && Date.now() - (session.lastStreamReconnectAt || 0) > 25000) {
+              session.lastStreamReconnectAt = Date.now();
+              console.warn(`[IIFL STREAM] ⚠️ Stream silent for ${(silentMs / 1000).toFixed(1)}s during market hours; refreshing stream connection...`);
+              iiflStream.disconnect();
+              iiflStream = null;
+              ensureIIFLStream(session);
+            }
+          }
+
+          // 2. Gentle REST safety-net sweep (~0.66 RPS) for quiet scrips with no MQTT tick in >= 3s
+          await refreshStaleWatchlistViaRest(session);
+        } else {
+          // Stream disconnected fallback: REST poll & compact delta/breakout push (NO 10,000-row spam)
+          const result = await refreshLiveQuotes(session, { watchlistOnly: false });
+          if (session.wsClients.size > 0) {
+            const events = result.events || [];
+            if (events.length > 0) {
+              broadcastToSession(session, {
+                type: 'action_watch_event',
+                events,
+                serverEmitMs: Date.now(),
+              }, { priority: true });
+            }
+            const touched = result.touchedQuotes || [];
+            if (touched.length > 0) {
+              broadcastToSession(session, {
+                type: 'delta_batch',
+                items: touched.map(q => quoteToDelta(q)),
+                serverEmitMs: Date.now(),
+              }, { priority: false });
+            }
+          }
+        }
       } else {
-        newEvents = advanceSimulation(session);
+        // Simulation mode: lightweight periodic sync
+        advanceSimulation(session);
+        if (session.wsClients.size > 0) {
+          broadcastToSession(session, {
+            type: 'simulation_sync',
+            quotes: session.quotes,
+            marketAnalysis: session.marketAnalysis,
+            session: publicSession(session),
+            watchlist: publicWatchlist(session),
+            timestamp: new Date().toISOString(),
+          }, { priority: false });
+        }
       }
 
-      if (session.wsClients.size > 0) {
-        broadcastToSession(session, {
-          type: 'tick',
-          quotes: session.quotes,
-          actionWatch: session.actionWatch,
-          marketAnalysis: session.marketAnalysis,
-          newEvents,
-          session: publicSession(session),
-          watchlist: publicWatchlist(session),
-          timestamp: new Date().toISOString(),
-        });
+      // Periodically sync marketAnalysis updates when scraper produces new data (~every 60s)
+      if (session.mode === 'LIVE' && session.wsClients.size > 0 && Date.now() - lastScraperAnalysisPushAt > 60000) {
+        lastScraperAnalysisPushAt = Date.now();
+        scheduleAnalysisBroadcast(session);
       }
     }
-    saveGlobalState();
   } catch (err) {
     console.error('[STREAMING TICK ERROR]', err.message);
   } finally {
     isTickRunning = false;
     if (isPollingActive) {
-      // Adaptive non-overlapping delay: ensures previous request is 100% completed
-      // before next request fires, eliminating 400 Bad Request, queue timeouts, and staggering!
       const elapsed = Date.now() - startTime;
-      const nextDelay = Math.max(CONFIG.quotePollMs - elapsed + rateLimitBackoffMs, 30);
+      const targetWait = streamActiveForAny
+        ? (1500 + rateLimitBackoffMs)
+        : simulationOnly
+          ? 3000
+          : (Math.max(CONFIG.quotePollMs, 800) + rateLimitBackoffMs);
+      const nextDelay = Math.max(targetWait - elapsed, 100);
       setTimeout(runStreamingTick, nextDelay);
     }
   }
@@ -2045,7 +2424,7 @@ async function runStreamingTick() {
 function startPolling() {
   if (isPollingActive) return;
   isPollingActive = true;
-  console.log(`⚡ Ultra-fast continuous streaming engine started (target interval: ${CONFIG.quotePollMs}ms)`);
+  console.log(`⚡ Real-time delta streaming + quiet-scrip safety sweep active (REST fallback interval: ${Math.max(CONFIG.quotePollMs, 800)}ms)`);
   runStreamingTick();
 }
 
@@ -2074,7 +2453,11 @@ app.post('/api/market-watch/refresh', async (req, res) => {
 });
 
 app.post('/api/nse/refresh', async (req, res) => {
+  const session = browserSession(req, res);
   const result = await nseScraper.scrapeNSE(true);
+  if (session.mode === 'LIVE') await refreshLiveQuotes(session, { forceRest: true });
+  else advanceSimulation(session);
+  scheduleAnalysisBroadcast(session);
   res.json(result);
 });
 
@@ -2342,16 +2725,18 @@ app.get('/api/watchlist', (req, res) => {
 
 app.post('/api/watchlist', (req, res) => {
   const session = browserSession(req, res);
-  const { exchange, instrumentId, symbol, basePrice } = req.body;
+  const { exchange, instrumentId, symbol, basePrice, segment, displayName } = req.body;
   if (!instrumentId || !exchange) return res.status(400).json({ message: 'Missing scrip identifiers.' });
 
   const key = instrumentKey({ exchange, instrumentId });
   if (session.watchlist.some((instrument) => instrumentKey(instrument) === key)) return res.status(400).json({ message: 'Scrip already in watchlist.' });
 
-  const next = makeInstrument([symbol || 'UNKNOWN', instrumentId, basePrice || 100, exchange]);
+  const next = makeInstrument([symbol || 'UNKNOWN', instrumentId, basePrice || 100, exchange, segment || 'Equity', displayName]);
   session.watchlist.push(next);
   session.quotes.push(session.mode === 'LIVE' ? makeEmptyLiveQuote(next, session.watchlist.length - 1) : makeSimulationQuote(next, session.watchlist.length - 1));
-  
+  rebuildQuoteIndex(session);
+  saveGlobalState();
+
   // Real-time stream subscription for the added scrip
   if (iiflStream && iiflStream.isConnected) {
     const ex = (exchange || 'NSEEQ').toLowerCase();
@@ -2361,13 +2746,10 @@ app.post('/api/watchlist', (req, res) => {
   // Instant 0ms response to client
   res.status(201).json(terminalPayload(session));
 
-  // Asynchronous background live quote fetch and WebSocket broadcast
+  // Broadcast watchlist update immediately and fetch single scrip snapshot cleanly in background
+  broadcastToSession(session, { type: 'watchlist', quotes: session.quotes, watchlist: publicWatchlist(session), actionWatch: session.actionWatch, session: publicSession(session), serverTimeMs: Date.now() }, { priority: true });
   if (session.mode === 'LIVE') {
-    refreshLiveQuotes(session).then(() => {
-      broadcastToSession(session, { type: 'watchlist', quotes: session.quotes, watchlist: publicWatchlist(session), actionWatch: session.actionWatch, session: publicSession(session) });
-    }).catch(() => {});
-  } else {
-    broadcastToSession(session, { type: 'watchlist', quotes: session.quotes, watchlist: publicWatchlist(session), actionWatch: session.actionWatch, session: publicSession(session) });
+    fetchSingleWatchlistQuote(session, next).catch(() => {});
   }
 });
 
@@ -2378,6 +2760,9 @@ app.delete('/api/watchlist/:exchange/:instrumentId', (req, res) => {
   if (index < 0) return res.status(404).json({ message: 'That scrip is not in this watchlist.' });
   session.watchlist.splice(index, 1);
   session.quotes.splice(index, 1);
+  session.intradayRanges.delete(key);
+  rebuildQuoteIndex(session);
+  saveGlobalState();
 
   // Unsubscribe from real-time binary stream
   if (iiflStream && iiflStream.isConnected) {
@@ -2386,7 +2771,7 @@ app.delete('/api/watchlist/:exchange/:instrumentId', (req, res) => {
   }
 
   // Notify WebSocket clients
-  broadcastToSession(session, { type: 'watchlist', quotes: session.quotes, watchlist: publicWatchlist(session), actionWatch: session.actionWatch, session: publicSession(session) });
+  broadcastToSession(session, { type: 'watchlist', quotes: session.quotes, watchlist: publicWatchlist(session), actionWatch: session.actionWatch, session: publicSession(session), serverTimeMs: Date.now() }, { priority: true });
   res.json(terminalPayload(session));
 });
 
@@ -2433,9 +2818,11 @@ app.post('/api/watchlist/reorder', (req, res) => {
 
   session.watchlist = nextWatchlist;
   session.quotes = nextQuotes;
+  rebuildQuoteIndex(session);
+  saveGlobalState();
 
   // Notify WebSocket clients
-  broadcastToSession(session, { type: 'watchlist', quotes: session.quotes, watchlist: publicWatchlist(session), actionWatch: session.actionWatch, session: publicSession(session) });
+  broadcastToSession(session, { type: 'watchlist', quotes: session.quotes, watchlist: publicWatchlist(session), actionWatch: session.actionWatch, session: publicSession(session), serverTimeMs: Date.now() }, { priority: true });
   res.json(terminalPayload(session));
 });
 
@@ -2700,7 +3087,7 @@ app.get('/auth/callback', async (req, res) => {
     const clientId = callbackClientId(req);
     console.log(`[IIFL Auth] 🔑 Exchanging auth code for client: ${clientId}...`);
     await exchangeAuthorizationCode(code, clientId, session);
-    await refreshLiveQuotes(session);
+    await refreshLiveQuotes(session, { forceRest: true, watchlistOnly: true });
     console.log('[IIFL Auth] ✅ Authentication successful. Switched session to LIVE mode.');
     res.redirect('/');
   } catch (error) {
@@ -2719,10 +3106,13 @@ app.get('*', sendTerminal);
 // ---------------------------------------------------------------------------
 const server = http.createServer(app);
 
-const wss = new WebSocketServer({ server, path: '/ws' });
+const wss = new WebSocketServer({ server, path: '/ws', perMessageDeflate: false });
 
 wss.on('connection', (ws, req) => {
   const session = browserSessions.get(GLOBAL_SESSION_ID);
+
+  ws.isAlive = true;
+  try { ws._socket?.setNoDelay?.(true); } catch (_) {}
 
   session.wsClients.add(ws);
   console.log(`[WS] Client connected (${session.wsClients.size} client(s), mode: ${session.mode})`);
@@ -2732,14 +3122,21 @@ wss.on('connection', (ws, req) => {
     type: 'init',
     sessionId: session.id,
     ...terminalPayload(session),
+    indicesData: session.indicesData,
     timestamp: new Date().toISOString(),
+    serverTimeMs: Date.now(),
   }));
+
+  ws.on('pong', () => {
+    ws.isAlive = true;
+  });
 
   ws.on('message', (data) => {
     try {
       const msg = JSON.parse(data);
       if (msg.type === 'ping') {
-        ws.send(JSON.stringify({ type: 'pong', timestamp: new Date().toISOString() }));
+        ws.isAlive = true;
+        ws.send(JSON.stringify({ type: 'pong', timestamp: new Date().toISOString(), serverTimeMs: Date.now() }));
       }
     } catch (_) { /* ignore malformed messages */ }
   });
@@ -2753,6 +3150,21 @@ wss.on('connection', (ws, req) => {
     session.wsClients.delete(ws);
   });
 });
+
+// Clean up zombie/half-open WebSocket connections so dead buffers never stall live broadcasts
+setInterval(() => {
+  for (const [, session] of browserSessions) {
+    for (const ws of session.wsClients) {
+      if (ws.isAlive === false) {
+        session.wsClients.delete(ws);
+        try { ws.terminate(); } catch (_) {}
+        continue;
+      }
+      ws.isAlive = false;
+      try { ws.ping(); } catch (_) {}
+    }
+  }
+}, 30000);
 
 server.listen(CONFIG.port, CONFIG.host, async () => {
   console.log(`Trader Terminal running at http://${CONFIG.host}:${CONFIG.port}`);
@@ -2789,7 +3201,10 @@ server.listen(CONFIG.port, CONFIG.host, async () => {
     advanceSimulation(globalSession);
     if (globalSession.accessToken) {
       console.log('[IIFL STREAM] 🔌 Restoring IIFL Stream on server startup...');
+      globalSession.quotes = globalSession.watchlist.map((inst, idx) => makeEmptyLiveQuote(inst, idx));
+      rebuildQuoteIndex(globalSession);
       ensureIIFLStream(globalSession);
+      refreshLiveQuotes(globalSession, { forceRest: true, watchlistOnly: true }).catch(() => {});
     }
   }
   startPolling();
