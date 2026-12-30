@@ -106,6 +106,7 @@
         <button class="active" data-analysis-tab="action">Action Watch</button>
         <button data-analysis-tab="high">52Wk High</button>
         <button data-analysis-tab="low">52Wk Low</button>
+        <button data-analysis-tab="volume">NSE Volume</button>
         <button data-analysis-tab="traded">Top Traded</button>
         <button data-analysis-tab="gainers">Top Gainers</button>
         <button data-analysis-tab="losers">Top Losers</button>
@@ -129,7 +130,16 @@
           <tbody id="analysis-body"></tbody>
         </table>
       </div>
-      <footer class="analysis-footer"><span id="analysis-summary">Action Watch · live market conditions</span><button id="analysis-refresh">Refresh</button></footer>
+      <footer class="analysis-footer">
+        <span id="analysis-summary">Action Watch · live market conditions</span>
+        <div id="volume-pagination" class="volume-pagination hidden">
+          <input id="volume-search" type="search" placeholder="Filter NSE symbol..." aria-label="Filter NSE volume scrips" />
+          <span id="volume-page-info" class="volume-page-info">1–50</span>
+          <button id="volume-prev" type="button">◀ Prev 50</button>
+          <button id="volume-next" type="button">Next 50 ▶</button>
+        </div>
+        <button id="analysis-refresh">Refresh</button>
+      </footer>
     </section>
 
     <!-- CHART MODAL -->
