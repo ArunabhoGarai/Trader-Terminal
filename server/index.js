@@ -34,6 +34,11 @@ nseMaster.startDailyNSESchedule(async () => {
       refreshedBse.forEach(inst => knownInstruments.set(instrumentKey(inst), inst));
     }
     syncCatalogWithNSEMaster();
+    ensureSearchIndex();
+    rebuildNseVolumeUniverse();
+    if (iiflStream && iiflStream.isConnected) {
+      syncStreamSubscriptions(browserSessions.get(GLOBAL_SESSION_ID));
+    }
     console.log(`[Market Catalog] ✅ Daily contracts refreshed: ${knownInstruments.size} active instruments across NSE & BSE.`);
   } catch (e) {
     console.warn('[Market Catalog] ⚠️ Daily sync notice:', e.message);
@@ -61,7 +66,12 @@ const IIFL_HEADERS = {
 };
 
 const MAX_WATCHLIST_SIZE = 400;
+const MAX_VOLUME_UNIVERSE = 4000;
+const IIFL_MAX_CLIENT_TOPICS = 6000;
+const IIFL_WATCHLIST_TOPIC_RESERVE = 450; // Reserved headroom under 6,000 limit for Market Watch + Indices + 52W channels
 const ACTION_WATCH_LIMIT = 10000;
+const VOLUME_SERIES_PRIORITY = { EQ: 0, BE: 1, SM: 2, ST: 3, BZ: 4, E1: 5, E2: 6 };
+const VOLUME_SERIES_RE = /-(EQ|BE|SM|ST|BZ|E1|E2)$/i;
 const SESSION_COOKIE = 'tt_session';
 const CONTRACT_CACHE_MS = 30 * 60 * 1000;
 
@@ -781,6 +791,460 @@ function updateActionWatch(session, nextQuotes) {
 }
 
 // ---------------------------------------------------------------------------
+// Real-time NSE Full-Universe Volume Scanner (~3,580–4,000 NSE Equities)
+// Isolated O(1) in-memory state: zero Action Watch contention & ToS compliant
+// ---------------------------------------------------------------------------
+let nseVolumeRecords = [];
+let nseVolumeSorted = [];
+let nseVolumeById = new Map();
+let nseVolumeUniverseVersion = -1;
+let nseVolumeDirty = false;
+let nseVolumeLastSortAt = 0;
+let nseVolumeSortMs = 0;
+let nseVolumeSeedInFlight = false;
+let nseVolumeSeededAt = 0;
+let nseVolumeSeedAbort = false;
+let volumeBroadcastTimer = null;
+
+function hashSimSeed(idStr) {
+  let h = 2166136261;
+  const s = String(idStr || '0');
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function makeVolumeRecord(inst, isSimMode = false) {
+  const sym = String(inst.symbol || '').toUpperCase().trim();
+  const seriesMatch = sym.match(VOLUME_SERIES_RE);
+  const series = seriesMatch ? seriesMatch[1].toUpperCase() : 'EQ';
+  const cleanSym = sym.replace(VOLUME_SERIES_RE, '').trim();
+  const basePrice = number(inst.basePrice, 100);
+  const rec = {
+    instrumentId: String(inst.instrumentId).trim(),
+    symbol: sym,
+    cleanSym,
+    series,
+    companyName: inst.displayName || sym,
+    exchange: 'NSEEQ',
+    segment: 'Equity',
+    lastPrice: 0,
+    close: 0,
+    open: 0,
+    high: 0,
+    low: 0,
+    diff: 0,
+    pctChange: 0,
+    tradedVolume: 0,
+    turnover: 0,
+    updatedAtMs: 0,
+    lastMqttTickAt: 0,
+    isSimulation: false,
+    _basePrice: basePrice,
+  };
+  if (isSimMode) applySimulationToVolumeRecord(rec);
+  return rec;
+}
+
+function applySimulationToVolumeRecord(rec) {
+  const h = hashSimSeed(rec.instrumentId);
+  const base = rec._basePrice > 0 ? rec._basePrice : (50 + (h % 2500));
+  const pct = +(((h % 1001) - 480) / 100).toFixed(2); // -4.80% .. +5.20%
+  const lp = +(base * (1 + pct / 100)).toFixed(2);
+  // Power-law-like realistic NSE volume spread from micro-caps (~5k) to top active stocks (~5Cr+)
+  const tier = h % 100;
+  const volBase = tier < 3 ? (8000000 + (h % 35000000))
+    : tier < 15 ? (1200000 + (h % 6500000))
+    : (8000 + (h % 950000));
+  rec.close = +base.toFixed(2);
+  rec.open = +(base * (1 + ((h % 13) - 6) * 0.001)).toFixed(2);
+  rec.lastPrice = lp;
+  rec.high = Math.max(lp, rec.open);
+  rec.low = Math.min(lp, rec.open);
+  rec.diff = +(lp - rec.close).toFixed(2);
+  rec.pctChange = pct;
+  rec.tradedVolume = volBase;
+  rec.turnover = lp * volBase;
+  rec.updatedAtMs = Date.now();
+  rec.isSimulation = true;
+}
+
+function rebuildNseVolumeUniverse(session = null) {
+  const targetSession = session || browserSessions.get(GLOBAL_SESSION_ID);
+  const isSim = !targetSession || targetSession.mode !== 'LIVE';
+  const prevById = nseVolumeById;
+
+  const watchIds = new Set(
+    (targetSession?.watchlist || [])
+      .filter(w => String(w.exchange || 'NSEEQ').toUpperCase() === 'NSEEQ')
+      .map(w => String(w.instrumentId || '').trim())
+  );
+
+  const candidates = [];
+  for (const inst of knownInstruments.values()) {
+    if (!inst || String(inst.exchange || '').toUpperCase() !== 'NSEEQ') continue;
+    const idStr = String(inst.instrumentId || '').trim();
+    if (!/^\d+$/.test(idStr)) continue;
+    const sym = String(inst.symbol || '').toUpperCase().trim();
+    const m = sym.match(VOLUME_SERIES_RE);
+    if (!m) continue;
+    const series = m[1].toUpperCase();
+    const cleanSym = sym.replace(VOLUME_SERIES_RE, '').trim();
+    const inNseMaster = Boolean(nseMaster.getListingDetails?.(cleanSym));
+    const priority =
+      (watchIds.has(idStr) ? 0 : inNseMaster ? 10 : 20) +
+      (VOLUME_SERIES_PRIORITY[series] ?? 9);
+    candidates.push({ inst, idStr, priority, cleanSym });
+  }
+
+  candidates.sort((a, b) => (a.priority - b.priority) || a.cleanSym.localeCompare(b.cleanSym));
+  const selected = candidates.slice(0, MAX_VOLUME_UNIVERSE);
+
+  const nextRecords = [];
+  const nextById = new Map();
+  for (const { inst, idStr } of selected) {
+    const existing = prevById.get(idStr);
+    const rec = existing || makeVolumeRecord(inst, isSim);
+    if (existing) {
+      rec.symbol = String(inst.symbol || existing.symbol).toUpperCase().trim();
+      rec.companyName = inst.displayName || existing.companyName;
+    }
+    nextRecords.push(rec);
+    nextById.set(idStr, rec);
+  }
+
+  nseVolumeRecords = nextRecords;
+  nseVolumeSorted = nextRecords.slice();
+  nseVolumeById = nextById;
+  nseVolumeUniverseVersion = knownInstruments.size;
+  nseVolumeDirty = true;
+  sortNseVolumeUniverse(true);
+}
+
+function resetNseVolumeUniverseForLive() {
+  nseVolumeSeedAbort = true;
+  nseVolumeSeedInFlight = false;
+  nseVolumeSeededAt = 0;
+  if (nseVolumeRecords.length === 0) rebuildNseVolumeUniverse();
+  for (let i = 0; i < nseVolumeRecords.length; i++) {
+    const rec = nseVolumeRecords[i];
+    rec.lastPrice = 0;
+    rec.close = 0;
+    rec.open = 0;
+    rec.high = 0;
+    rec.low = 0;
+    rec.diff = 0;
+    rec.pctChange = 0;
+    rec.tradedVolume = 0;
+    rec.turnover = 0;
+    rec.updatedAtMs = 0;
+    rec.lastMqttTickAt = 0;
+    rec.isSimulation = false;
+  }
+  nseVolumeDirty = true;
+}
+
+function updateVolumeRecordFromQuote(streamQuote) {
+  if (!streamQuote || String(streamQuote.exchange || 'NSEEQ').toUpperCase() !== 'NSEEQ') return false;
+  const idStr = String(streamQuote.instrumentId || '').trim();
+  const rec = nseVolumeById.get(idStr);
+  if (!rec) return false;
+
+  const lp = number(streamQuote.lastPrice, 0);
+  if (lp > 0) rec.lastPrice = lp;
+  if (streamQuote.close > 0) rec.close = streamQuote.close;
+  if (streamQuote.open > 0) rec.open = streamQuote.open;
+  if (streamQuote.high > 0) rec.high = streamQuote.high;
+  if (streamQuote.low > 0) rec.low = streamQuote.low;
+  if (Number.isFinite(streamQuote.pctChange)) rec.pctChange = streamQuote.pctChange;
+  if (Number.isFinite(streamQuote.diff)) rec.diff = streamQuote.diff;
+  if (streamQuote.tradedVolume > 0 || rec.isSimulation) {
+    rec.tradedVolume = number(streamQuote.tradedVolume, rec.isSimulation ? 0 : rec.tradedVolume);
+  }
+  rec.turnover = (rec.lastPrice || 0) * (rec.tradedVolume || 0);
+  rec.lastMqttTickAt = streamQuote.receivedAtMs || Date.now();
+  rec.updatedAtMs = Date.now();
+  rec.isSimulation = false;
+  nseVolumeDirty = true;
+  return true;
+}
+
+function sortNseVolumeUniverse(force = false) {
+  if (!force && !nseVolumeDirty) return;
+  if (nseVolumeSorted.length !== nseVolumeRecords.length) {
+    nseVolumeSorted = nseVolumeRecords.slice();
+  }
+  const hasPerf = typeof performance !== 'undefined' && typeof performance.now === 'function';
+  const t0 = hasPerf ? performance.now() : Date.now();
+  nseVolumeSorted.sort((a, b) =>
+    (b.tradedVolume - a.tradedVolume) ||
+    (b.turnover - a.turnover) ||
+    a.symbol.localeCompare(b.symbol)
+  );
+  const t1 = hasPerf ? performance.now() : Date.now();
+  nseVolumeSortMs = +(Math.max(0, t1 - t0)).toFixed(2);
+  nseVolumeLastSortAt = Date.now();
+  nseVolumeDirty = false;
+}
+
+function getVolumeScannerPage(session, page = 0, limit = 50, query = '') {
+  if (nseVolumeRecords.length === 0 && knownInstruments.size > 0) {
+    rebuildNseVolumeUniverse(session);
+  }
+  if (nseVolumeDirty || (nseVolumeSorted.length !== nseVolumeRecords.length)) {
+    sortNseVolumeUniverse(true);
+  }
+
+  const safeLimit = Math.max(1, Math.min(Number(limit) || 50, 100));
+  const needle = String(query || '').trim().toUpperCase();
+
+  let activeCount = 0;
+  let seededCount = 0;
+  let sourceList = nseVolumeSorted;
+  const totalCount = sourceList.length;
+
+  for (let i = 0; i < totalCount; i++) {
+    const r = sourceList[i];
+    if (r.tradedVolume > 0) activeCount++;
+    if (r.updatedAtMs > 0) seededCount++;
+  }
+
+  let filtered = sourceList;
+  if (needle) {
+    filtered = [];
+    for (let i = 0; i < sourceList.length; i++) {
+      const r = sourceList[i];
+      if (
+        r.symbol.includes(needle) ||
+        r.cleanSym.includes(needle) ||
+        r.companyName.toUpperCase().includes(needle) ||
+        r.instrumentId === needle
+      ) {
+        filtered.push(r);
+      }
+    }
+  }
+
+  const filteredCount = filtered.length;
+  const totalPages = Math.max(1, Math.ceil(filteredCount / safeLimit));
+  const safePage = Math.max(0, Math.min(Number(page) || 0, totalPages - 1));
+  const start = safePage * safeLimit;
+  const slice = filtered.slice(start, start + safeLimit);
+
+  const items = slice.map((r, idx) => ({
+    rank: start + idx + 1,
+    instrumentId: r.instrumentId,
+    symbol: r.symbol,
+    companyName: r.companyName,
+    series: r.series,
+    exchange: r.exchange,
+    segment: r.segment,
+    lastPrice: r.lastPrice,
+    close: r.close,
+    open: r.open,
+    high: r.high,
+    low: r.low,
+    diff: r.diff,
+    pctChange: r.pctChange,
+    tradedVolume: r.tradedVolume,
+    turnover: r.turnover,
+    updatedAtMs: r.updatedAtMs,
+  }));
+
+  return {
+    page: safePage,
+    limit: safeLimit,
+    totalCount,
+    filteredCount,
+    activeCount,
+    seededCount,
+    seedInProgress: nseVolumeSeedInFlight,
+    totalPages,
+    hasPrev: safePage > 0,
+    hasMore: start + safeLimit < filteredCount,
+    sortMs: nseVolumeSortMs,
+    mode: session?.mode || 'SIMULATION',
+    items,
+    serverEmitMs: Date.now(),
+  };
+}
+
+async function seedNseVolumeViaRest(session, force = false) {
+  if (!session || !session.accessToken || session.mode !== 'LIVE') return false;
+  if (nseVolumeSeedInFlight) return false;
+  const now = Date.now();
+  // Respect IIFL REST quotas: seed once per session or >= 30s explicit cooldown
+  if (!force && nseVolumeSeededAt > 0) return false;
+  if (force && nseVolumeSeededAt > 0 && now - nseVolumeSeededAt < 30000) return false;
+
+  if (nseVolumeRecords.length === 0) rebuildNseVolumeUniverse(session);
+  if (nseVolumeRecords.length === 0) return false;
+
+  nseVolumeSeedInFlight = true;
+  nseVolumeSeedAbort = false;
+  const tokenAtStart = session.accessToken;
+
+  try {
+    const chunks = [];
+    for (let i = 0; i < nseVolumeRecords.length; i += 50) {
+      chunks.push(
+        nseVolumeRecords.slice(i, i + 50).map(r => ({
+          exchange: 'NSEEQ',
+          instrumentId: r.instrumentId,
+        }))
+      );
+    }
+
+    // Strict IIFL ToS pacing: 2 requests per 420ms (~4.7 RPS, well below 10 OPS Market Quotes cap)
+    const { authFailed, rateLimited } = await postMarketQuotesChunks(tokenAtStart, chunks, 4500, {
+      concurrency: 2,
+      pauseMs: 420,
+      stopOnRateLimit: true,
+      shouldAbort: () => nseVolumeSeedAbort || !session.accessToken || session.accessToken !== tokenAtStart || session.mode !== 'LIVE',
+      onBatchResults: (batchResults) => {
+        const resultsByKey = mapRestResultsByKey(batchResults);
+        let updated = 0;
+        for (const q of batchResults) {
+          if (!q) continue;
+          const idCandidate = String(
+            q.instrumentId ?? q.InstrumentId ?? q.InstrumentID ??
+            q.exchangeInstrumentId ?? q.exchangeInstrumentID ?? q.ExchangeInstrumentId ?? q.ExchangeInstrumentID ??
+            q.token ?? q.Token ?? ''
+          ).trim();
+          const rec = (idCandidate && nseVolumeById.get(idCandidate)) || null;
+          if (!rec) continue;
+          const raw = lookupRestQuote(resultsByKey, rec) || q;
+          const norm = quoteFromPayload(raw, rec, 0);
+          // Never let an older REST snapshot stomp a newer live MQTT tick
+          const restVol = number(norm.tradedVolume, 0);
+          if (!rec.lastMqttTickAt || restVol >= rec.tradedVolume) {
+            if (norm.lastPrice > 0) rec.lastPrice = norm.lastPrice;
+            if (norm.close > 0) rec.close = norm.close;
+            if (norm.open > 0) rec.open = norm.open;
+            if (norm.high > 0) rec.high = norm.high;
+            if (norm.low > 0) rec.low = norm.low;
+            if (Number.isFinite(norm.pctChange)) rec.pctChange = norm.pctChange;
+            if (Number.isFinite(norm.diff)) rec.diff = norm.diff;
+            if (restVol > 0) rec.tradedVolume = restVol;
+            rec.turnover = (rec.lastPrice || 0) * (rec.tradedVolume || 0);
+            rec.updatedAtMs = Date.now();
+            rec.isSimulation = false;
+            updated++;
+          }
+        }
+        if (updated > 0) nseVolumeDirty = true;
+      },
+    });
+
+    if (authFailed) {
+      clearSession(session, 'IIFL session expired. Sign in again to continue live data.');
+      return false;
+    }
+    if (rateLimited) {
+      console.warn('[VOLUME SCANNER] ⚠️ Paused REST seed on IIFL 429 rate-limit signal; MQTT live stream continues updating.');
+      return false;
+    }
+    nseVolumeSeededAt = Date.now();
+    return true;
+  } finally {
+    nseVolumeSeedInFlight = false;
+  }
+}
+
+function flushVolumeSubscribers() {
+  for (const [, session] of browserSessions) {
+    if (!session?.wsClients || session.wsClients.size === 0) continue;
+    const subscribers = [];
+    for (const ws of session.wsClients) {
+      if (ws.readyState === 1 && ws.volumeView?.active && ws.bufferedAmount <= 512 * 1024) {
+        subscribers.push(ws);
+      }
+    }
+    if (subscribers.length === 0) continue;
+
+    if (nseVolumeDirty) {
+      sortNseVolumeUniverse(true);
+    } else if (Date.now() - nseVolumeLastSortAt < 200) {
+      // Nothing changed since last frame and no view needs re-sort
+      continue;
+    } else {
+      continue;
+    }
+
+    // Cache serialized slice per (page, limit, query) so multiple open viewers share 1 stringify
+    const pageCache = new Map();
+    for (const ws of subscribers) {
+      const p = ws.volumeView.page || 0;
+      const lim = ws.volumeView.limit || 50;
+      const q = ws.volumeView.q || '';
+      const cacheKey = `${p}:${lim}:${q}`;
+      let json = pageCache.get(cacheKey);
+      if (!json) {
+        json = JSON.stringify({
+          type: 'volume_update',
+          ...getVolumeScannerPage(session, p, lim, q),
+        });
+        pageCache.set(cacheKey, json);
+      }
+      try { ws.send(json); } catch (_) {}
+    }
+  }
+}
+
+function ensureVolumeBroadcastLoop() {
+  if (volumeBroadcastTimer) return;
+  volumeBroadcastTimer = setInterval(flushVolumeSubscribers, 250);
+}
+
+let scannerIdSet = new Set();
+let scannerIdSourceVersion = '';
+
+function rebuildScannerIdSet(session) {
+  const next = new Set();
+  const ma = session?.marketAnalysis;
+  if (ma) {
+    for (const list of [ma.highs, ma.lows, ma.gainers, ma.losers]) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (!item) continue;
+        if (item.instrumentId && /^\d+$/.test(String(item.instrumentId).trim())) {
+          next.add(String(item.instrumentId).trim());
+        } else if (item.symbol || item.nseSymbol) {
+          const inst = findInstrumentBySymbol(item.nseSymbol || item.symbol, 'NSEEQ', false);
+          if (inst?.instrumentId) {
+            item.instrumentId = String(inst.instrumentId).trim();
+            next.add(item.instrumentId);
+          }
+        }
+      }
+    }
+  }
+  scannerIdSet = next;
+  scannerIdSourceVersion = `${next.size}:${Date.now()}`;
+}
+
+function isPriorityStreamTick(session, streamQuote) {
+  const idStr = String(streamQuote?.instrumentId || '').trim();
+  if (!idStr) return false;
+  if (
+    idStr === '999920000' || idStr === '26000' ||
+    idStr === '999920005' || idStr === '26009' ||
+    idStr === '999901' || idStr === '10001'
+  ) {
+    return true;
+  }
+  if (findQuoteIndex(session, streamQuote.exchange, idStr, '') >= 0) {
+    return true;
+  }
+  if (scannerIdSet.has(idStr)) {
+    return true;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
 // IIFL Real-Time Binary Market Data Stream Integration
 // ---------------------------------------------------------------------------
 function ensureIIFLStream(session) {
@@ -805,6 +1269,12 @@ function ensureIIFLStream(session) {
     });
 
     iiflStream.on('quote', (streamQuote) => {
+      // 1. Always update in-memory 3,580–4,000 NSE Volume Universe in O(1) (zero cloning)
+      updateVolumeRecordFromQuote(streamQuote);
+
+      // 2. Skip Action Watch / watchlist allocations for unwatched non-scanner NSE volume scrips
+      if (!isPriorityStreamTick(session, streamQuote)) return;
+
       handleIncomingStreamQuote(session, streamQuote);
     });
 
@@ -857,7 +1327,26 @@ function syncStreamSubscriptions(session) {
   addTopic('nseeq'); // prod/marketfeed/high52week/v1/nseeq & low52week/v1/nseeq
   addTopic('nsefo'); // prod/marketfeed/high52week/v1/nsefo & low52week/v1/nsefo
 
-  console.log(`[IIFL STREAM] 📡 Registering ${orderedTopics.length} focused subscriptions (${session.watchlist?.length || 0} Watchlist Scrips + Indices + NSE 52W Channels)...`);
+  // 4. Full NSE Active Equity Universe for real-time descending Volume Scanner
+  // Strictly bounded under 6,000 max topics while preserving Market Watch reserve headroom
+  if (nseVolumeRecords.length === 0 || nseVolumeUniverseVersion !== knownInstruments.size) {
+    rebuildNseVolumeUniverse(session);
+  }
+  const volumeTopicBudget = Math.max(0, IIFL_MAX_CLIENT_TOPICS - IIFL_WATCHLIST_TOPIC_RESERVE);
+  let volumeSubscribedCount = 0;
+  for (let i = 0; i < nseVolumeRecords.length; i++) {
+    if (orderedTopics.length >= volumeTopicBudget) break;
+    const topic = `nseeq/${nseVolumeRecords[i].instrumentId}`;
+    if (!added.has(topic)) {
+      added.add(topic);
+      orderedTopics.push(topic);
+      volumeSubscribedCount++;
+    } else {
+      volumeSubscribedCount++;
+    }
+  }
+
+  console.log(`[IIFL STREAM] 📡 Registering ${orderedTopics.length} ToS-compliant subscriptions (${session.watchlist?.length || 0} Watchlist + Indices + 52W + ${nseVolumeRecords.length} NSE Volume Universe)...`);
   iiflStream.subscribe(orderedTopics);
 }
 
@@ -1145,8 +1634,9 @@ function handle52WEvent(session, instrumentId, price, isHigh) {
   const cleanSym = String(sym || '').replace(/-(EQ|BE|SM|ST|BZ|E1|E2|N[1-9]|RR)$/i, '').toUpperCase().trim();
   const nse52 = cleanSym ? (nse52WMaster.get52WBounds(cleanSym) || nse52WMaster.get52WBounds(sym)) : null;
 
-  // 2. Fetch latest live price data from quote cache or live quotes
-  const liveQuote = session.quotes?.find(q => String(q.instrumentId) === instIdStr) || 
+  // 2. Fetch latest live price data from quote cache or live quotes or NSE volume store
+  const liveQuote = session.quotes?.find(q => String(q.instrumentId) === instIdStr) ||
+                    nseVolumeById.get(instIdStr) ||
                     session.scannerQuotesCache?.get(instIdStr);
 
   const ltp = liveQuote?.lastPrice || price;
@@ -1236,6 +1726,7 @@ function handle52WEvent(session, instrumentId, price, isHigh) {
         targetList.unshift(newItem);
         if (targetList.length > 500) targetList.pop();
       }
+      scannerIdSet.add(instIdStr);
     }
   }
 
@@ -1272,6 +1763,7 @@ function clearSession(session, message) {
   pendingQuoteDeltas.clear();
   session.quotes = session.watchlist.map((inst, idx) => makeSimulationQuote(inst, idx));
   rebuildQuoteIndex(session);
+  rebuildNseVolumeUniverse(session);
   ensureIIFLStream(session);
   saveGlobalState();
   if (session.wsClients?.size > 0) {
@@ -1323,10 +1815,18 @@ async function exchangeAuthorizationCode(code, clientId, session) {
   pendingQuoteDeltas.clear();
   session.quotes = session.watchlist.map((inst, idx) => makeEmptyLiveQuote(inst, idx));
   rebuildQuoteIndex(session);
+  resetNseVolumeUniverseForLive();
   saveGlobalState();
 
   // Launch real-time binary stream
   ensureIIFLStream(session);
+
+  // Backfill full ~3,580-4,000 NSE Equity Day Volumes once in gentle ToS-paced background chunks (~4.7 RPS)
+  setTimeout(() => {
+    if (session.mode === 'LIVE' && session.accessToken) {
+      seedNseVolumeViaRest(session).catch(() => {});
+    }
+  }, 4000);
 }
 
 let rateLimitBackoffMs = 0;
@@ -1405,11 +1905,19 @@ function quoteToDelta(quote, newEvents = []) {
   return payload;
 }
 
-async function postMarketQuotesChunks(accessToken, chunks, timeoutMs = 4000) {
+async function postMarketQuotesChunks(accessToken, chunks, timeoutMs = 4000, options = {}) {
   const results = [];
   let authFailed = false;
   let rateLimited = false;
   let lastErrorMsg = '';
+
+  const {
+    concurrency = 5,
+    pauseMs = 250,
+    stopOnRateLimit = false,
+    shouldAbort = null,
+    onBatchResults = null,
+  } = options;
 
   const headers = {
     ...IIFL_HEADERS,
@@ -1417,19 +1925,21 @@ async function postMarketQuotesChunks(accessToken, chunks, timeoutMs = 4000) {
     'Authorization': `Bearer ${accessToken}`,
   };
 
-  // Pace in groups of 5 concurrent requests so bursts never breach IIFL 10 RPS rate limit
-  const BATCH_CONCURRENCY = 5;
+  // Pace concurrent requests so bursts stay comfortably below IIFL 10 RPS rate limit
+  const BATCH_CONCURRENCY = Math.max(1, Number(concurrency) || 5);
   for (let i = 0; i < chunks.length; i += BATCH_CONCURRENCY) {
+    if (typeof shouldAbort === 'function' && shouldAbort()) break;
     const batch = chunks.slice(i, i + BATCH_CONCURRENCY);
     const settled = await Promise.allSettled(
       batch.map(chunk => axios.post(`${CONFIG.apiBaseUrl}/marketdata/marketquotes`, chunk, { headers, timeout: timeoutMs }))
     );
 
+    const batchResults = [];
     for (const outcome of settled) {
       if (outcome.status === 'fulfilled') {
         const res = outcome.value;
         if (res && Array.isArray(res.data?.result)) {
-          results.push(...res.data.result);
+          batchResults.push(...res.data.result);
         }
       } else {
         const err = outcome.reason;
@@ -1444,9 +1954,17 @@ async function postMarketQuotesChunks(accessToken, chunks, timeoutMs = 4000) {
       }
     }
 
-    if (authFailed) break;
+    if (batchResults.length > 0) {
+      if (typeof onBatchResults === 'function') {
+        onBatchResults(batchResults);
+      } else {
+        results.push(...batchResults);
+      }
+    }
+
+    if (authFailed || (stopOnRateLimit && rateLimited)) break;
     if (i + BATCH_CONCURRENCY < chunks.length) {
-      await new Promise(resolve => setTimeout(resolve, 250));
+      await new Promise(resolve => setTimeout(resolve, pauseMs));
     }
   }
 
@@ -1899,6 +2417,7 @@ async function refreshLiveQuotes(session, options = {}) {
       session.marketAnalysis.losers = enrichedLosers;
       session.marketAnalysis.volume = realNseData.volume || [];
       session.marketAnalysis.value = realNseData.value || [];
+      rebuildScannerIdSet(session);
     }
 
     session.quotes = nextQuotes;
@@ -2011,6 +2530,34 @@ function advanceSimulation(session) {
     }
     return existing;
   });
+
+  rebuildScannerIdSet(session);
+
+  if (session.mode !== 'LIVE') {
+    if (nseVolumeRecords.length === 0 && knownInstruments.size > 0) {
+      rebuildNseVolumeUniverse(session);
+    } else if (nseVolumeRecords.length > 0 && session.wsClients?.size > 0) {
+      let hasVolViewer = false;
+      for (const ws of session.wsClients) {
+        if (ws.readyState === 1 && ws.volumeView?.active) { hasVolViewer = true; break; }
+      }
+      if (hasVolViewer) {
+        // Light simulation drift on 25 records when offline UI viewer is open
+        for (let k = 0; k < 25; k++) {
+          const rec = nseVolumeSorted[Math.floor(Math.random() * Math.min(200, nseVolumeSorted.length))];
+          if (!rec) continue;
+          const step = Math.floor(15000 + Math.random() * 120000);
+          rec.tradedVolume = (rec.tradedVolume || 0) + step;
+          const driftPct = +(Math.min(18, Math.max(-18, rec.pctChange + (Math.random() - 0.48) * 0.2))).toFixed(2);
+          rec.pctChange = driftPct;
+          rec.lastPrice = +(Math.max(1, (rec.close || rec.lastPrice || 100) * (1 + driftPct / 100))).toFixed(2);
+          rec.turnover = rec.lastPrice * rec.tradedVolume;
+          rec.updatedAtMs = Date.now();
+        }
+        nseVolumeDirty = true;
+      }
+    }
+  }
 
   return [];
 }
@@ -2561,6 +3108,11 @@ app.all('/api/listings/refresh', async (req, res) => {
       refreshedBse.forEach(inst => knownInstruments.set(instrumentKey(inst), inst));
     }
     const syncedCount = syncCatalogWithNSEMaster();
+    ensureSearchIndex();
+    rebuildNseVolumeUniverse();
+    if (iiflStream && iiflStream.isConnected) {
+      syncStreamSubscriptions(browserSessions.get(GLOBAL_SESSION_ID));
+    }
     
     // Check specific scrips for verification
     const jpl = knownInstruments.get('NSEEQ:766830') || findInstrumentBySymbol('JPL');
@@ -2690,6 +3242,20 @@ app.get('/api/analysis/refresh', async (req, res) => {
   }
 
   res.json(session.marketAnalysis);
+});
+
+app.get('/api/volume-scanner', (req, res) => {
+  const session = browserSession(req, res);
+  const page = Math.max(0, Number(req.query.page) || 0);
+  const limit = Math.max(1, Math.min(Number(req.query.limit) || 50, 100));
+  const q = String(req.query.q || '').slice(0, 32);
+  const forceSeed = req.query.refresh === '1' || req.query.refresh === 'true';
+
+  if (session.mode === 'LIVE' && session.accessToken && (forceSeed || (nseVolumeSeededAt === 0 && !nseVolumeSeedInFlight))) {
+    seedNseVolumeViaRest(session, forceSeed).catch(() => {});
+  }
+
+  res.json(getVolumeScannerPage(session, page, limit, q));
 });
 
 // Utility: Fetch IIFL INDICES.json to dynamically resolve SENSEX token
@@ -2856,10 +3422,13 @@ app.delete('/api/watchlist/:exchange/:instrumentId', (req, res) => {
   rebuildQuoteIndex(session);
   saveGlobalState();
 
-  // Unsubscribe from real-time binary stream
+  // Unsubscribe from real-time binary stream ONLY if not part of live NSE Volume Universe
   if (iiflStream && iiflStream.isConnected) {
-    const ex = (req.params.exchange || 'NSEEQ').toLowerCase();
-    iiflStream.unsubscribe([`${ex}/${String(req.params.instrumentId).trim()}`]);
+    const rawEx = String(req.params.exchange || 'NSEEQ').toUpperCase().trim();
+    const idStr = String(req.params.instrumentId || '').trim();
+    if (!(rawEx === 'NSEEQ' && nseVolumeById.has(idStr))) {
+      iiflStream.unsubscribe([`${rawEx.toLowerCase()}/${idStr}`]);
+    }
   }
 
   // Notify WebSocket clients with compact payload
@@ -3230,6 +3799,23 @@ wss.on('connection', (ws, req) => {
       if (msg.type === 'ping') {
         ws.isAlive = true;
         ws.send(JSON.stringify({ type: 'pong', timestamp: new Date().toISOString(), serverTimeMs: Date.now() }));
+      } else if (msg.type === 'volume_view') {
+        const nextActive = Boolean(msg.active);
+        const nextPage = Math.max(0, Number(msg.page) || 0);
+        const nextLimit = Math.max(1, Math.min(Number(msg.limit) || 50, 100));
+        const nextQ = String(msg.q || '').slice(0, 32);
+        ws.volumeView = { active: nextActive, page: nextPage, limit: nextLimit, q: nextQ };
+        if (nextActive) {
+          if (session.mode === 'LIVE' && session.accessToken && nseVolumeSeededAt === 0 && !nseVolumeSeedInFlight) {
+            seedNseVolumeViaRest(session, false).catch(() => {});
+          }
+          try {
+            ws.send(JSON.stringify({
+              type: 'volume_update',
+              ...getVolumeScannerPage(session, nextPage, nextLimit, nextQ),
+            }));
+          } catch (_) {}
+        }
       }
     } catch (_) { /* ignore malformed messages */ }
   });
@@ -3286,7 +3872,9 @@ server.listen(CONFIG.port, CONFIG.host, async () => {
 
   syncCatalogWithNSEMaster();
   ensureSearchIndex();
-  console.log(`[IIFL Catalog] ✅ Successfully pre-loaded contracts into memory (Total Catalog size: ${knownInstruments.size} instruments across NSE & BSE).`);
+  rebuildNseVolumeUniverse(browserSessions.get(GLOBAL_SESSION_ID));
+  ensureVolumeBroadcastLoop();
+  console.log(`[IIFL Catalog] ✅ Successfully pre-loaded contracts into memory (Total Catalog size: ${knownInstruments.size} instruments across NSE & BSE; NSE Volume Universe: ${nseVolumeRecords.length} scrips).`);
 
   // STEP 2: Safely launch background services only after Equity Catalog is ready
   console.log('[Services] 🚀 Starting background services (IIFL Stream, Quote Polling, NSE Scraper, Sensex Resolver)...');
@@ -3297,8 +3885,14 @@ server.listen(CONFIG.port, CONFIG.host, async () => {
       console.log('[IIFL STREAM] 🔌 Restoring IIFL Stream on server startup...');
       globalSession.quotes = globalSession.watchlist.map((inst, idx) => makeEmptyLiveQuote(inst, idx));
       rebuildQuoteIndex(globalSession);
+      resetNseVolumeUniverseForLive();
       ensureIIFLStream(globalSession);
       refreshLiveQuotes(globalSession, { forceRest: true, watchlistOnly: true }).catch(() => {});
+      setTimeout(() => {
+        if (globalSession.mode === 'LIVE' && globalSession.accessToken) {
+          seedNseVolumeViaRest(globalSession).catch(() => {});
+        }
+      }, 4000);
     }
   }
   startPolling();

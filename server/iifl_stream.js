@@ -57,6 +57,7 @@ class IIFLMarketDataStream extends EventEmitter {
     this.client = null;
     this.isConnected = false;
     this.subscribedTopics = new Set();
+    this._subscribeTimers = new Set();
     this.reconnectTimer = null;
     this.isExplicitDisconnect = false;
     this.lastMessageAt = 0;
@@ -93,6 +94,7 @@ class IIFLMarketDataStream extends EventEmitter {
     }
 
     // Tear down any existing or reconnecting client cleanly before creating a new socket
+    this._clearSubscribeTimers();
     if (this.client) {
       try {
         this.client.removeAllListeners();
@@ -171,40 +173,49 @@ class IIFLMarketDataStream extends EventEmitter {
    */
   subscribe(rawTokens) {
     if (!Array.isArray(rawTokens) || rawTokens.length === 0) return;
-    
+
     const MAX_TOTAL_TOPICS = 6000;
-    const fullTopics = [];
+    const TOPIC_TOKEN_RE = /^[0-9a-z/]+$/;
+    const newTopics = [];
+    const queued = new Set();
+
+    const pushTopic = (topic) => {
+      if (this.subscribedTopics.has(topic) || queued.has(topic)) return false;
+      if (this.subscribedTopics.size + newTopics.length >= MAX_TOTAL_TOPICS) return null;
+      queued.add(topic);
+      newTopics.push(topic);
+      return true;
+    };
 
     for (const raw of rawTokens) {
-      if (this.subscribedTopics.size + fullTopics.length >= MAX_TOTAL_TOPICS) {
+      if (this.subscribedTopics.size + newTopics.length >= MAX_TOTAL_TOPICS) {
         console.warn(`[IIFL STREAM] ⚠️ Reached max subscription limit of ${MAX_TOTAL_TOPICS} topics. Ignoring further subscriptions.`);
         break;
       }
 
       const clean = String(raw).trim().toLowerCase();
-      if (!clean) continue;
+      if (!clean || !TOPIC_TOKEN_RE.test(clean)) continue;
 
       if (clean === 'nseeq' || clean === 'bseeq' || clean === 'nsefo') {
         // Event channels (52W High/Low, Circuits, Status)
-        fullTopics.push(this.TOPIC_52HIGH + clean);
-        fullTopics.push(this.TOPIC_52LOW + clean);
-        fullTopics.push(this.TOPIC_STATUS + clean);
-        fullTopics.push(this.TOPIC_UPPER_CIRCUIT + clean);
-        fullTopics.push(this.TOPIC_LOWER_CIRCUIT + clean);
+        pushTopic(this.TOPIC_52HIGH + clean);
+        pushTopic(this.TOPIC_52LOW + clean);
+        pushTopic(this.TOPIC_STATUS + clean);
+        pushTopic(this.TOPIC_UPPER_CIRCUIT + clean);
+        pushTopic(this.TOPIC_LOWER_CIRCUIT + clean);
       } else if (
         clean.endsWith('/999920000') || clean.endsWith('/999920005') ||
         clean.endsWith('/999901') || clean.endsWith('/26000') || clean.endsWith('/26009')
       ) {
         // Indices
-        fullTopics.push(this.TOPIC_INDEX + clean);
-        fullTopics.push(this.TOPIC_MW + clean);
+        pushTopic(this.TOPIC_INDEX + clean);
+        pushTopic(this.TOPIC_MW + clean);
       } else {
         // Market quotes
-        fullTopics.push(this.TOPIC_MW + clean);
+        pushTopic(this.TOPIC_MW + clean);
       }
     }
 
-    const newTopics = fullTopics.filter(t => !this.subscribedTopics.has(t));
     newTopics.forEach(t => this.subscribedTopics.add(t));
 
     if (this.isConnected && this.client && newTopics.length > 0) {
@@ -221,6 +232,7 @@ class IIFLMarketDataStream extends EventEmitter {
     const fullTopics = [];
     for (const raw of rawTokens) {
       const clean = String(raw).trim().toLowerCase();
+      if (!clean) continue;
       fullTopics.push(this.TOPIC_MW + clean);
       fullTopics.push(this.TOPIC_INDEX + clean);
     }
@@ -234,23 +246,47 @@ class IIFLMarketDataStream extends EventEmitter {
     }
   }
 
+  _clearSubscribeTimers() {
+    for (const timer of this._subscribeTimers) {
+      clearTimeout(timer);
+    }
+    this._subscribeTimers.clear();
+  }
+
   /**
-   * Internal batch subscription helper (strictly max 1024 topics per MQTT SUB request)
+   * Internal batch subscription helper (strictly max 1024 topics per MQTT SUB request, ToS-paced across batches)
    */
   _rawSubscribe(topicsList) {
     const BATCH_SIZE = 1024;
-    console.log(`[IIFL STREAM] 📡 Dispatching ${topicsList.length} subscriptions in chunks of up to ${BATCH_SIZE}...`);
+    const BATCH_PACE_MS = 120;
+    const totalBatches = Math.ceil(topicsList.length / BATCH_SIZE);
+    console.log(`[IIFL STREAM] 📡 Dispatching ${topicsList.length} subscriptions across ${totalBatches} chunk(s) of up to ${BATCH_SIZE}...`);
+
     for (let i = 0; i < topicsList.length; i += BATCH_SIZE) {
       const batch = topicsList.slice(i, i + BATCH_SIZE);
-      const batchNum = Math.floor(i / BATCH_SIZE) + 1;
-      const totalBatches = Math.ceil(topicsList.length / BATCH_SIZE);
-      this.client.subscribe(batch, { qos: 0 }, (err, granted) => {
-        if (err) {
-          console.warn(`[IIFL STREAM] ⚠️ Batch ${batchNum}/${totalBatches} subscription error:`, err.message);
-        } else {
-          console.log(`[IIFL STREAM] ✅ Batch ${batchNum}/${totalBatches} active: ${batch.length} topic(s) (granted: ${granted?.length || 0}). Total active: ${this.subscribedTopics.size}.`);
-        }
-      });
+      const batchIdx = Math.floor(i / BATCH_SIZE);
+      const batchNum = batchIdx + 1;
+
+      const sendBatch = () => {
+        if (!this.isConnected || !this.client) return;
+        this.client.subscribe(batch, { qos: 0 }, (err, granted) => {
+          if (err) {
+            console.warn(`[IIFL STREAM] ⚠️ Batch ${batchNum}/${totalBatches} subscription error:`, err.message);
+          } else {
+            console.log(`[IIFL STREAM] ✅ Batch ${batchNum}/${totalBatches} active: ${batch.length} topic(s) (granted: ${granted?.length || 0}). Total active: ${this.subscribedTopics.size}.`);
+          }
+        });
+      };
+
+      if (batchIdx === 0) {
+        sendBatch();
+      } else {
+        const timer = setTimeout(() => {
+          this._subscribeTimers.delete(timer);
+          sendBatch();
+        }, batchIdx * BATCH_PACE_MS);
+        this._subscribeTimers.add(timer);
+      }
     }
   }
 
@@ -260,6 +296,7 @@ class IIFLMarketDataStream extends EventEmitter {
   disconnect() {
     this.isExplicitDisconnect = true;
     this.isConnected = false;
+    this._clearSubscribeTimers();
     if (this.client) {
       try {
         this.client.removeAllListeners();
