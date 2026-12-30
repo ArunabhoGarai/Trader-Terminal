@@ -38,6 +38,25 @@ const state = {
   lastAlertCount: 0,
   isEditMode: false,
   breakoutBadges: new Map(),
+  // Real-time NSE Full-Universe Volume Scanner state (paginated 50 rows/page)
+  volumePage: 0,
+  volumeLimit: 50,
+  volumeQuery: '',
+  volumeScanner: {
+    page: 0,
+    limit: 50,
+    totalCount: 0,
+    filteredCount: 0,
+    activeCount: 0,
+    seededCount: 0,
+    seedInProgress: false,
+    totalPages: 1,
+    hasPrev: false,
+    hasMore: false,
+    sortMs: 0,
+    mode: 'SIMULATION',
+    items: [],
+  },
 };
 
 let chartInstance = null;
@@ -554,10 +573,24 @@ function renderAnalysis() {
     return;
   }
 
+  const volPaginationEl = el('volume-pagination');
+  if (volPaginationEl) {
+    volPaginationEl.classList.toggle('hidden', state.analysisTab !== 'volume');
+  }
+
   const tabName = document.querySelector(`[data-analysis-tab="${state.analysisTab}"]`)?.textContent || 'Action Watch';
   const modeLabel = state.session?.mode === 'LIVE' ? 'live IIFL market data' : 'simulation data';
   const wsLabel = state.wsConnected ? '· WebSocket connected' : '· polling';
-  el('analysis-summary').textContent = `${tabName} · ${modeLabel} ${wsLabel}`;
+  if (state.analysisTab === 'volume') {
+    const vs = state.volumeScanner || {};
+    const total = Number(vs.totalCount || 0);
+    const active = Number(vs.activeCount || 0);
+    const seedNote = vs.seedInProgress ? ' · syncing baseline' : '';
+    const sortNote = vs.sortMs !== undefined ? ` · ${vs.sortMs}ms sort` : '';
+    el('analysis-summary').textContent = `NSE Volume (${total.toLocaleString('en-IN')} NSE) · ${active.toLocaleString('en-IN')} active · ${modeLabel}${seedNote}${sortNote}`;
+  } else {
+    el('analysis-summary').textContent = `${tabName} · ${modeLabel} ${wsLabel}`;
+  }
   
   const thead = el('analysis-head');
   if (thead) {
@@ -579,6 +612,8 @@ function renderAnalysis() {
       thead.innerHTML = `<tr><th>Symbol</th><th>Company Name</th><th>Price</th><th id="analysis-sort-chg" style="cursor:pointer; user-select:none; color:${state.analysisSortBy?.startsWith('pct') ? '#1a73e8' : 'inherit'}">Chg (%Chg)${chgIcon}</th><th>Prev Close</th><th id="analysis-sort-vol" style="cursor:pointer; user-select:none; color:${state.analysisSortBy?.startsWith('vol') ? '#1a73e8' : 'inherit'}">Realtime Volume${volIcon}</th>${highHeader}${lowHeader}<th>Open</th></tr>`;
     } else if (state.analysisTab === 'quantity') {
       thead.innerHTML = `<tr><th>Symbol</th><th>Series</th><th>LTP</th><th>Chg (%Chg)</th><th>Total Traded Vol</th><th>Turnover (Cr)</th></tr>`;
+    } else if (state.analysisTab === 'volume') {
+      thead.innerHTML = `<tr><th style="width:42px">#</th><th>Symbol</th><th>Company Name</th><th>LTP</th><th>Chg (%Chg)</th><th>Total Volume</th><th>Turnover (Cr)</th><th>High</th><th>Low</th><th>Close</th></tr>`;
     } else if (state.analysisTab === 'traded') {
       thead.innerHTML = `<tr><th>Symbol</th><th>Series</th><th>LTP</th><th>Chg (%Chg)</th><th>Total Traded Vol</th><th>Turnover (Cr)</th></tr>`;
     } else {
@@ -620,6 +655,54 @@ function renderAnalysis() {
 
     // Update alert count badge
     updateAlertBadge(rows.length);
+    applyAnalysisColumnWidths();
+    makeColumnsResizable(document.querySelector('.analysis-table'));
+    restoreSelectedColumnHighlight();
+    return;
+  }
+
+  if (state.analysisTab === 'volume') {
+    const vs = state.volumeScanner || {};
+    const items = Array.isArray(vs.items) ? vs.items : [];
+    const total = Number(vs.filteredCount ?? vs.totalCount ?? 0);
+    const startRank = items.length > 0 ? Number(items[0].rank || (state.volumePage * state.volumeLimit + 1)) : 0;
+    const endRank = items.length > 0 ? Number(items[items.length - 1].rank || (startRank + items.length - 1)) : 0;
+
+    const infoEl = el('volume-page-info');
+    if (infoEl) {
+      infoEl.textContent = total > 0 ? `${startRank.toLocaleString('en-IN')}–${endRank.toLocaleString('en-IN')} of ${total.toLocaleString('en-IN')}` : '0 of 0';
+    }
+    const prevBtn = el('volume-prev');
+    const nextBtn = el('volume-next');
+    if (prevBtn) prevBtn.disabled = !vs.hasPrev && state.volumePage <= 0;
+    if (nextBtn) nextBtn.disabled = !vs.hasMore;
+
+    el('analysis-body').innerHTML = items.map((item) => {
+      const qKey = `${item.exchange || 'NSEEQ'}:${item.instrumentId}`;
+      const lp = Number(item.lastPrice) || 0;
+      const close = Number(item.close) || lp;
+      const pct = Number(item.pctChange) || 0;
+      const diff = Number.isFinite(Number(item.diff)) && item.diff !== 0 ? Number(item.diff) : (close > 0 ? lp - close : 0);
+      const sign = diff > 0 ? '+' : (diff < 0 ? '-' : '');
+      const chgText = `${sign}${Math.abs(diff).toFixed(2)} (${pct > 0 ? '+' : (pct < 0 ? '-' : '')}${Math.abs(pct).toFixed(2)}%)`;
+      const chgClass = diff > 0 ? 'chg-fill-pos' : diff < 0 ? 'chg-fill-neg' : 'chg-fill-flat';
+      const vol = Number(item.tradedVolume) || 0;
+      const volFormatted = vol > 0 ? vol.toLocaleString('en-IN') : '-';
+      const turnoverCr = item.turnover > 0 ? (Number(item.turnover) / 10000000).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '-';
+      return `<tr data-key="${escapeHtml(qKey)}" style="cursor:pointer">
+        <td style="text-align:center; color:#5b6567; font-family:var(--mono)">${item.rank}</td>
+        <td class="scrip-sym">${escapeHtml(item.symbol)}</td>
+        <td class="scrip-name">${escapeHtml(item.companyName || item.symbol)}</td>
+        <td class="analysis-rate" style="font-weight:bold">${lp > 0 ? fmt(lp) : '-'}</td>
+        <td class="${chgClass}">${escapeHtml(chgText)}</td>
+        <td class="analysis-rate" style="font-weight:bold; color:#107c41">${volFormatted}</td>
+        <td class="analysis-rate">${turnoverCr}</td>
+        <td class="analysis-rate">${item.high > 0 ? fmt(item.high) : '-'}</td>
+        <td class="analysis-rate">${item.low > 0 ? fmt(item.low) : '-'}</td>
+        <td class="analysis-rate">${close > 0 ? fmt(close) : '-'}</td>
+      </tr>`;
+    }).join('') || '<tr><td colspan="10" class="analysis-empty">Waiting for live NSE volume ticks...</td></tr>';
+
     applyAnalysisColumnWidths();
     makeColumnsResizable(document.querySelector('.analysis-table'));
     restoreSelectedColumnHighlight();
@@ -742,13 +825,30 @@ function updateAlertBadge(alertCount) {
   }
 }
 
+function sendVolumeViewSubscription() {
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+  const analysisWin = el('analysis-window');
+  const active = Boolean(analysisWin && !analysisWin.classList.contains('is-hidden') && state.analysisTab === 'volume');
+  try {
+    state.ws.send(JSON.stringify({
+      type: 'volume_view',
+      active,
+      page: state.volumePage || 0,
+      limit: state.volumeLimit || 50,
+      q: state.volumeQuery || '',
+    }));
+  } catch (_) {}
+}
+
 function showAnalysis() {
   el('analysis-window').classList.remove('is-hidden');
+  sendVolumeViewSubscription();
   startAnalysisPolling();
   renderAnalysis();
 }
 function closeAnalysis() { 
   el('analysis-window').classList.add('is-hidden'); 
+  sendVolumeViewSubscription();
   stopAnalysisPolling();
 }
 function toast(message) { const target = el('toast'); target.textContent = message; target.classList.add('show'); clearTimeout(toast.timer); toast.timer = setTimeout(() => target.classList.remove('show'), 2600); }
@@ -897,6 +997,7 @@ function connectWebSocket() {
     state.wsConnected = true;
     state.wsReconnectDelay = 1000;
     setSession(state.session);
+    sendVolumeViewSubscription();
     toast('Real-time feed connected');
   };
 
@@ -951,10 +1052,23 @@ function scheduleAnalysisOnlyRender() {
   analysisRenderTimer = setTimeout(() => {
     analysisRenderTimer = null;
     const analysisWin = el('analysis-window');
-    if (analysisWin && !analysisWin.classList.contains('is-hidden') && state.analysisTab !== 'action') {
+    if (analysisWin && !analysisWin.classList.contains('is-hidden') && state.analysisTab !== 'action' && state.analysisTab !== 'volume') {
       renderAnalysis();
     }
   }, 350);
+}
+
+let volumeRenderRaf = false;
+function scheduleVolumeRender() {
+  if (volumeRenderRaf) return;
+  volumeRenderRaf = true;
+  requestAnimationFrame(() => {
+    volumeRenderRaf = false;
+    const analysisWin = el('analysis-window');
+    if (analysisWin && !analysisWin.classList.contains('is-hidden') && state.analysisTab === 'volume') {
+      renderAnalysis();
+    }
+  });
 }
 
 function applyIndexUpdate(name, data) {
@@ -1260,7 +1374,7 @@ function applyDeltaPatch(delta, opts = {}) {
   }
 
   // 6. If non-action scanner tab is visible, throttle scanner-only re-render (never rebuilds Market Watch DOM)
-  if (!opts.deferRender && analysisWin && !analysisWin.classList.contains('is-hidden') && state.analysisTab !== 'action') {
+  if (!opts.deferRender && analysisWin && !analysisWin.classList.contains('is-hidden') && state.analysisTab !== 'action' && state.analysisTab !== 'volume') {
     scheduleAnalysisOnlyRender();
   }
 }
@@ -1292,10 +1406,15 @@ function handleWebSocketMessage(data) {
           updateLiveChartTick(state.quotes);
         }
         const analysisWin = el('analysis-window');
-        if (analysisWin && !analysisWin.classList.contains('is-hidden') && state.analysisTab !== 'action') {
+        if (analysisWin && !analysisWin.classList.contains('is-hidden') && state.analysisTab !== 'action' && state.analysisTab !== 'volume') {
           scheduleAnalysisOnlyRender();
         }
       }
+      break;
+
+    case 'volume_update':
+      state.volumeScanner = data;
+      scheduleVolumeRender();
       break;
 
     case 'action_watch_event':
@@ -1474,6 +1593,7 @@ async function reorderWatchlist(keys) {
 
 async function openChart(key) {
   const quote = state.quotes.find(q => keyFor(q) === key)
+    || state.volumeScanner?.items?.find(q => keyFor(q) === key)
     || state.marketAnalysis?.highs?.find(q => keyFor(q) === key)
     || state.marketAnalysis?.lows?.find(q => keyFor(q) === key)
     || state.marketAnalysis?.gainers?.find(q => keyFor(q) === key)
@@ -1809,10 +1929,30 @@ function startIndicesPoll() {
 // ---------------------------------------------------------------------------
 let analysisPollTimer = null;
 
-async function fetchAnalysisData() {
+async function fetchAnalysisData(forceRefresh = false) {
   if (el('analysis-window').classList.contains('is-hidden')) return; 
   
   const tab = state.analysisTab || 'high';
+  if (tab === 'volume') {
+    try {
+      const params = new URLSearchParams({
+        page: String(state.volumePage || 0),
+        limit: String(state.volumeLimit || 50),
+        q: state.volumeQuery || '',
+      });
+      if (forceRefresh) params.set('refresh', '1');
+      const res = await fetch(`/api/volume-scanner?${params}`, { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      state.volumeScanner = data;
+      if (typeof data.page === 'number') state.volumePage = data.page;
+      if (!el('analysis-window').classList.contains('is-hidden') && state.analysisTab === 'volume') {
+        renderAnalysis();
+      }
+    } catch (_) { /* non-critical */ }
+    return;
+  }
+
   try {
     const res = await fetch(`/api/analysis/refresh?tab=${tab}`);
     if (!res.ok) return;
@@ -1827,7 +1967,7 @@ async function fetchAnalysisData() {
     if (Array.isArray(data.volume) && data.volume.length > 0) state.marketAnalysis.volume = data.volume;
     if (Array.isArray(data.value) && data.value.length > 0) state.marketAnalysis.value = data.value;
     
-    if (!el('analysis-window').classList.contains('is-hidden') && state.analysisTab !== 'action') renderAnalysis();
+    if (!el('analysis-window').classList.contains('is-hidden') && state.analysisTab !== 'action' && state.analysisTab !== 'volume') renderAnalysis();
   } catch (_) { /* non-critical */ }
 }
 
@@ -1941,6 +2081,12 @@ function bindEvents() {
   el('refresh-quotes').addEventListener('click', () => refreshQuotes());
 
   el('analysis-refresh').addEventListener('click', async () => {
+    if (state.analysisTab === 'volume') {
+      toast('Syncing NSE Volume Scanner...');
+      await fetchAnalysisData(true);
+      sendVolumeViewSubscription();
+      return;
+    }
     toast('Triggering NSE Market Data Refresh...');
     try {
       const response = await fetch('/api/nse/refresh', { method: 'POST' });
@@ -1951,6 +2097,37 @@ function bindEvents() {
       toast('Failed to reach NSE scraper.');
     }
   });
+  const volPrev = el('volume-prev');
+  const volNext = el('volume-next');
+  const volSearch = el('volume-search');
+  if (volPrev) {
+    volPrev.addEventListener('click', () => {
+      if (state.volumePage <= 0) return;
+      state.volumePage -= 1;
+      sendVolumeViewSubscription();
+      fetchAnalysisData();
+    });
+  }
+  if (volNext) {
+    volNext.addEventListener('click', () => {
+      if (!state.volumeScanner?.hasMore) return;
+      state.volumePage += 1;
+      sendVolumeViewSubscription();
+      fetchAnalysisData();
+    });
+  }
+  if (volSearch) {
+    let volSearchTimer = null;
+    volSearch.addEventListener('input', () => {
+      clearTimeout(volSearchTimer);
+      volSearchTimer = setTimeout(() => {
+        state.volumeQuery = volSearch.value.trim();
+        state.volumePage = 0;
+        sendVolumeViewSubscription();
+        fetchAnalysisData();
+      }, 120);
+    });
+  }
   el('connect-iifl').addEventListener('click', () => { if (state.session.mode !== 'LIVE') window.location.assign('/auth/login'); });
   const logoutBtn = el('logout-iifl');
   if (logoutBtn) {
@@ -1972,6 +2149,7 @@ function bindEvents() {
     state.selectedAnalysisColIndex = null;
     state.analysisTab = button.dataset.analysisTab; 
     document.querySelectorAll('[data-analysis-tab]').forEach((tab) => tab.classList.toggle('active', tab === button)); 
+    sendVolumeViewSubscription();
     renderAnalysis(); 
     fetchAnalysisData(); 
   }));
